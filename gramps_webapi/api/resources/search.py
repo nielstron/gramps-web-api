@@ -37,20 +37,13 @@ from ...auth.const import PERM_TRIGGER_REINDEX, PERM_VIEW_PRIVATE
 from ...const import PRIMARY_GRAMPS_OBJECTS
 from ..auth import has_permissions, require_permissions
 from ..blueprint import api_blueprint
-from ..search import (
-    SearchIndexer,
-    SemanticSearchIndexer,
-    get_search_indexer,
-    get_semantic_search_indexer,
-)
+from ..search import get_search_indexer
 from ..tasks import (
     AsyncResult,
     make_task_response,
     run_task,
     search_reindex_full,
-    search_reindex_full_semantic,
     search_reindex_incremental,
-    search_reindex_incremental_semantic,
 )
 from ..util import (
     get_db_handle,
@@ -59,7 +52,7 @@ from ..util import (
 )
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
-from .schemas import SearchResultSchema
+from .schemas import DateFormatQueryArgs, SearchResultSchema
 from .util import (
     abort_with_message,
     get_citation_profile_for_object,
@@ -73,7 +66,7 @@ from .util import (
 from .views import get_object_summaries_view
 
 
-class SearchQueryArgs(Schema):
+class SearchQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /search/."""
 
     locale = fields.Str(
@@ -91,7 +84,10 @@ class SearchQueryArgs(Schema):
     semantic = fields.Boolean(
         load_default=False,
         metadata={
-            "description": "If true, use semantic (vector) search rather than full-text search."
+            "description": (
+                "Ignored. Semantic search was removed in version 3.25.0;"
+                " the parameter is accepted for backward compatibility."
+            )
         },
     )
     page = fields.Int(
@@ -227,18 +223,9 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
         """Get search result."""
         tree = get_tree_from_jwt_or_fail()
         try:
-            if args["semantic"]:
-                searcher: SearchIndexer | SemanticSearchIndexer = (
-                    get_semantic_search_indexer(tree)
-                )
-            else:
-                searcher = get_search_indexer(tree)
+            searcher = get_search_indexer(tree)
         except ValueError as exc:
             abort_with_message(503, str(exc))
-        if args["semantic"] and args.get("sort"):
-            abort_with_message(
-                422, "the sort parameter is not allowed with semantic search"
-            )
         if args.get("change"):
             match = re.match(r"^(<=|>=|<|>)(\d+(\.\d+)?)$", args["change"])
             if match:
@@ -250,6 +237,9 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
             change_op = None
             change_value = None
 
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         total, hits = searcher.search(
             query=args["query"],
             page=args["page"],
@@ -260,9 +250,9 @@ class SearchResource(GrampsJSONEncoder, ProtectedResource):
             object_types=args.get("type") or None,
             change_op=change_op,
             change_value=change_value,
+            locale=locale,
         )
         if hits:
-            locale = get_locale_for_language(args["locale"], default=True)
             summaries = (
                 get_object_summaries_view(
                     self.db_handle,
@@ -307,7 +297,10 @@ class SearchIndexQueryArgs(Schema):
     semantic = fields.Boolean(
         load_default=False,
         metadata={
-            "description": "If true, use semantic (vector) search rather than full-text search."
+            "description": (
+                "Ignored. Semantic search was removed in version 3.25.0;"
+                " the parameter is accepted for backward compatibility."
+            )
         },
     )
 
@@ -321,18 +314,7 @@ class SearchIndexResource(ProtectedResource):
         require_permissions([PERM_TRIGGER_REINDEX])
         tree = get_tree_from_jwt_or_fail()
         user_id = get_jwt_identity()
-        if args["full"]:
-            task_func = (
-                search_reindex_full_semantic
-                if args["semantic"]
-                else search_reindex_full
-            )
-        else:
-            task_func = (
-                search_reindex_incremental_semantic
-                if args["semantic"]
-                else search_reindex_incremental
-            )
+        task_func = search_reindex_full if args["full"] else search_reindex_incremental
         task = run_task(task_func, tree=tree, user_id=user_id)
         if isinstance(task, AsyncResult):
             return make_task_response(task)

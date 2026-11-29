@@ -58,6 +58,7 @@ PERM_ADD_OBJ = "AddObject"
 PERM_DEL_OBJ = "DeleteObject"
 PERM_DEL_OBJ_BATCH = "BatchDeleteObjects"
 PERM_IMPORT_FILE = "ImportFile"
+PERM_MANAGE_BACKUPS = "ManageBackups"
 PERM_VIEW_SETTINGS = "ViewSettings"
 PERM_EDIT_SETTINGS = "EditSettings"
 PERM_TRIGGER_REINDEX = "TriggerReindex"
@@ -104,6 +105,7 @@ PERMISSIONS[ROLE_OWNER] = PERMISSIONS[ROLE_EDITOR] | {
     PERM_EDIT_USER_ROLE,
     PERM_VIEW_OTHER_USER,
     PERM_IMPORT_FILE,
+    PERM_MANAGE_BACKUPS,
     PERM_TRIGGER_REINDEX,
     PERM_EDIT_TREE,
     PERM_REPAIR_TREE,
@@ -129,8 +131,18 @@ PERMISSIONS[ROLE_ADMIN] = PERMISSIONS[ROLE_OWNER] | {
     PERM_DISABLE_TREE,
 }
 
+# Users with a negative role (disabled or unconfirmed) hold no permissions,
+# but the role must still be a key here: get_permissions() looks up
+# PERMISSIONS[user.role] directly, and the OIDC callback resolves permissions
+# before it checks for a disabled account, so a missing key raises instead of
+# reaching the "Account Under Review" page. Local login is unaffected (it
+# rejects a negative role before any permission lookup).
+PERMISSIONS[ROLE_DISABLED] = set()
+PERMISSIONS[ROLE_UNCONFIRMED] = set()
+
 # keys/values for user claims
 CLAIM_LIMITED_SCOPE = "limited_scope"
+CLAIM_TOKEN_VERSION = "token_version"
 SCOPE_RESET_PW = "reset_password"
 SCOPE_CONF_EMAIL = "confirm_email"
 SCOPE_CREATE_ADMIN = "create_admin"
@@ -139,6 +151,23 @@ SCOPE_ACCEPT_INVITATION = "accept_invitation"
 
 # persistent access token scopes
 ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS = "anniversaries_ics"
+ACCESS_TOKEN_SCOPE_SYNC = "sync"
 ACCESS_TOKEN_SCOPES = {
     ACCESS_TOKEN_SCOPE_ANNIVERSARIES_ICS,
+    ACCESS_TOKEN_SCOPE_SYNC,
 }
+# Permissions a JWT issued from a persistent access token may carry, by scope.
+# This is an allowlist: the user's permissions are intersected with it, so a
+# permission added later is not granted unless it is listed here. Scopes that
+# never issue a JWT (like the ICS feed) have no entry.
+ACCESS_TOKEN_SCOPE_PERMISSIONS = {
+    ACCESS_TOKEN_SCOPE_SYNC: frozenset(
+        {PERM_VIEW_PRIVATE, PERM_ADD_OBJ, PERM_EDIT_OBJ, PERM_DEL_OBJ}
+    ),
+}
+# Scopes where a user can hold several tokens, one per device, each with its
+# own label, so that one device can be revoked without affecting the others.
+# The other scopes have a single token per user that is rotated in place.
+ACCESS_TOKEN_SCOPES_MULTIPLE = frozenset({ACCESS_TOKEN_SCOPE_SYNC})
+ACCESS_TOKEN_MAX_PER_SCOPE = 20
+ACCESS_TOKEN_LABEL_MAX_LENGTH = 100

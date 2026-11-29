@@ -29,10 +29,11 @@ import os
 import smtplib
 import socket
 import threading
+from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from http import HTTPStatus
-from typing import Any, BinaryIO, NoReturn, Optional, Sequence
+from typing import Any, BinaryIO, Iterator, NoReturn, Optional, Sequence
 
 import gramps.gen.lib
 from celery import Task
@@ -44,7 +45,6 @@ from flask import (
     has_app_context,
     jsonify,
     make_response,
-    request,
 )
 from flask_jwt_extended import get_jwt, get_jwt_identity
 from flask_jwt_extended.exceptions import WrongTokenError
@@ -52,35 +52,12 @@ from gramps.cli.clidbman import NAME_FILE, CLIDbManager
 from gramps.gen.config import config
 from gramps.gen.const import GRAMPS_LOCALE
 from gramps.gen.db.base import DbReadBase
-from gramps.gen.db.dbconst import (
-    CITATION_KEY,
-    DBBACKEND,
-    EVENT_KEY,
-    FAMILY_KEY,
-    MEDIA_KEY,
-    NOTE_KEY,
-    PERSON_KEY,
-    PLACE_KEY,
-    REPOSITORY_KEY,
-    SOURCE_KEY,
-)
+from gramps.gen.db.dbconst import DBBACKEND
 from gramps.gen.db.exceptions import DbUpgradeRequiredError
 from gramps.gen.dbstate import DbState
-from gramps.gen.errors import HandleError
 from gramps.gen.lib.json_utils import data_to_object, object_to_dict
-from gramps.gen.proxy import PrivateProxyDb
-from gramps.gen.proxy.private import (
-    sanitize_citation,
-    sanitize_event,
-    sanitize_family,
-    sanitize_media,
-    sanitize_person,
-    sanitize_place,
-    sanitize_repository,
-    sanitize_source,
-)
 from gramps.gen.proxy.proxybase import ProxyDbBase
-from gramps.gen.user import UserBase
+from gramps.gen.user import User, UserBase
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import RAISE
 from webargs.flaskparser import FlaskParser
@@ -96,6 +73,8 @@ from ..const import (
     TREE_MULTI,
 )
 from ..dbmanager import WebDbManager
+from ..util.task_state import progress_reporter
+from .access import AccessPolicy, RestrictedDb
 from .auth import has_permissions
 
 _tree_write_locks: dict[str, threading.RLock] = {}
@@ -144,187 +123,84 @@ parser = Parser()
 use_args = parser.use_args
 
 
-class ModifiedPrivateProxyDb(PrivateProxyDb):
-    """PrivateProxyDb with additional methods."""
+class InfoCollectorMixin:
+    """Mixin collecting `info` and `warn` messages instead of discarding them.
+
+    Gramps delivers end-of-run reports - most notably the GEDCOM import report
+    listing every line that could not be parsed - by calling `User.info()`,
+    whose default implementation does nothing. Importers also call
+    `User.warn()` for problems they work around, like an outdated Gramps XML
+    version or a GEDCOM file exported by Legacy. Classes using this mixin keep
+    both kinds of message, in the order they were emitted, in `info_messages`
+    so they can be returned to the client.
+    """
+
+    info_messages: list[str]
+
+    def info(self, msg1, infotext, parent=None, monospaced=False) -> None:
+        """Collect information intended for the user."""
+        self._collect(msg1, infotext)
+
+    def warn(self, title, warning="") -> None:
+        """Collect a warning intended for the user."""
+        self._collect(title, warning)
+
+    def _collect(self, *parts) -> None:
+        """Join the non-empty parts into one message and keep it."""
+        message = "\n".join(str(part) for part in parts if part)
+        if message:
+            self.info_messages.append(message)
+
+
+class ErrorRaisingMixin:
+    """Mixin turning error notifications into an aborted request.
+
+    Gramps importers report a fatal problem by calling `User.notify_error()`
+    and then returning `None`. The default implementation discards the
+    message, which would leave only a generic failure without the reason.
+
+    Some importers also report a problem they recovered from this way, like
+    the CSV importer's unresolved references after committing its data. If
+    `error_messages` is a list, the messages are collected there instead, and
+    the caller decides from the importer's return value whether it failed.
+
+    The messages usually embed the path of the file being processed. If
+    `hidden_dir` is set, it is stripped from them, so the server's directory
+    layout ends up neither in the response nor in the logs.
+    """
+
+    hidden_dir: str | None = None
+    error_messages: list[str] | None = None
+
+    def notify_error(self, title: str, error: str = "") -> None:
+        """Notify the user of an error."""
+        message = f"{title}\n\n{error}"
+        if self.hidden_dir:
+            message = message.replace(self.hidden_dir + os.sep, "")
+        if self.error_messages is not None:
+            self.error_messages.append(message.strip())
+            return
+        abort_with_message(HTTPStatus.INTERNAL_SERVER_ERROR, message)
+
+    def notify_db_error(self, error: str) -> None:
+        """Notify the user of a DB error."""
+        self.notify_error(title="Low level database corruption detected", error=error)
+
+    def notify_db_repair(self, error: str) -> None:
+        """Notify the user their DB might need repair."""
+        self.notify_error(title="Error detected in database.", error=error)
+
+
+class ImportUser(ErrorRaisingMixin, InfoCollectorMixin, User):
+    """Silent user collecting info messages, for imports without a task."""
 
     def __init__(self, *args, **kwargs):
-        """Initialize self."""
-        super().__init__(*args, **kwargs)
-        self.name_formats = self.db.name_formats
-
-    def get_dbname(self):
-        """Get the name of the database."""
-        return self.db.get_dbname()
-
-    def get_summary(self):
-        """Return dictionary of summary item."""
-        return self.db.get_summary()
-
-    def get_surname_list(self):
-        """Return the list of locale-sorted surnames contained in the database."""
-        return self.db.get_surname_list()
-
-    def get_place_types(self):
-        """Return custom place types assocated with places in the database."""
-        return self.db.get_place_types()
-
-    def set_name_group_mapping(self, name, group):
-        """Set a name group mapping."""
-        return self.db.set_name_group_mapping(name, group)
-
-    # the below methods are to fix a bug in Gramps.
-    # can be removed once bug is fixed in Gramps and version
-    # requirement is updated.
-    def get_media_from_handle(self, handle):
-        """
-        Finds an Object in the database from the passed Gramps ID.
-        If no such Object exists, None is returned.
-        """
-        media = self.db.get_media_from_handle(handle)
-        if media and not media.get_privacy():
-            return _sanitize_media_patched(self.db, media)
-        return None
-
-    def get_media_from_gramps_id(self, val):
-        """
-        Finds a Media in the database from the passed Gramps ID.
-        If no such Media exists, None is returned.
-        """
-        obj = self.db.get_media_from_gramps_id(val)
-        if obj and not obj.get_privacy():
-            return _sanitize_media_patched(self.db, obj)
-        return None
-
-    def _iter_handles(self, obj_key):
-        """
-        Return an iterator over the handles of all non-private objects.
-        """
-        # faster than the include_* predicates, which instantiate every object.
-        # _iter_raw_data is implemented by every backend, so no assumptions
-        # about the storage schema (or the tree scoping) are needed here.
-        for handle, data in self.basedb._iter_raw_data(obj_key):
-            if not data.private:
-                yield handle
-
-    def iter_person_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Person in
-        the database.
-        """
-        return self._iter_handles(PERSON_KEY)
-
-    def iter_family_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Family in
-        the database.
-        """
-        return self._iter_handles(FAMILY_KEY)
-
-    def iter_event_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Event in
-        the database.
-        """
-        return self._iter_handles(EVENT_KEY)
-
-    def iter_source_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Source in
-        the database.
-        """
-        return self._iter_handles(SOURCE_KEY)
-
-    def iter_citation_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Citation
-        in the database.
-        """
-        return self._iter_handles(CITATION_KEY)
-
-    def iter_place_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Place in
-        the database.
-        """
-        return self._iter_handles(PLACE_KEY)
-
-    def iter_media_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Media
-        Object in the database.
-        """
-        return self._iter_handles(MEDIA_KEY)
-
-    def iter_repository_handles(self):
-        """
-        Return an iterator over database handles, one handle for each
-        Repository in the database.
-        """
-        return self._iter_handles(REPOSITORY_KEY)
-
-    def iter_note_handles(self):
-        """
-        Return an iterator over database handles, one handle for each Note in
-        the database.
-        """
-        return self._iter_handles(NOTE_KEY)
-
-    def iter_people(self):
-        """Return an iterator over Person objects, filtered and sanitized."""
-        for obj in self.db.iter_people():
-            if not obj.get_privacy():
-                yield sanitize_person(self.db, obj)
-
-    def iter_families(self):
-        """Return an iterator over Family objects, filtered and sanitized."""
-        for obj in self.db.iter_families():
-            if not obj.get_privacy():
-                yield sanitize_family(self.db, obj)
-
-    def iter_events(self):
-        """Return an iterator over Event objects, filtered and sanitized."""
-        for obj in self.db.iter_events():
-            if not obj.get_privacy():
-                yield sanitize_event(self.db, obj)
-
-    def iter_places(self):
-        """Return an iterator over Place objects, filtered and sanitized."""
-        for obj in self.db.iter_places():
-            if not obj.get_privacy():
-                yield sanitize_place(self.db, obj)
-
-    def iter_sources(self):
-        """Return an iterator over Source objects, filtered and sanitized."""
-        for obj in self.db.iter_sources():
-            if not obj.get_privacy():
-                yield sanitize_source(self.db, obj)
-
-    def iter_citations(self):
-        """Return an iterator over Citation objects, filtered and sanitized."""
-        for obj in self.db.iter_citations():
-            if not obj.get_privacy():
-                yield sanitize_citation(self.db, obj)
-
-    def iter_media(self):
-        """Return an iterator over Media objects, filtered and sanitized."""
-        for obj in self.db.iter_media():
-            if not obj.get_privacy():
-                yield _sanitize_media_patched(self.db, obj)
-
-    def iter_repositories(self):
-        """Return an iterator over Repository objects, filtered and sanitized."""
-        for obj in self.db.iter_repositories():
-            if not obj.get_privacy():
-                yield sanitize_repository(self.db, obj)
-
-    def iter_notes(self):
-        """Return an iterator over Note objects, filtered (nothing to sanitize)."""
-        for obj in self.db.iter_notes():
-            if not obj.get_privacy():
-                yield obj
+        """Init."""
+        User.__init__(self, *args, **kwargs)
+        self.info_messages = []
 
 
-class UserTaskProgress(UserBase):
+class UserTaskProgress(ErrorRaisingMixin, InfoCollectorMixin, UserBase):
     """Web API specific implementation of `gramps.gen.user.UserBase`.
 
     Needed for implementing progress displays. This has nothing
@@ -336,20 +212,21 @@ class UserTaskProgress(UserBase):
             self, callback=self._callback, error=None, uistate=None, dbstate=None
         )
         self.task = task
+        self._report = progress_reporter()
         self.steps = 0
         self.current_step = 0
         self.progress_title = ""
         self.progress_message = ""
+        self.info_messages = []
+
+    def _update_state(self, meta: dict) -> None:
+        """Report progress, unless running outside a tracked task."""
+        self._report(meta)
 
     def _callback(self, percentage, text=None):
         """Report only the percentage."""
         if percentage >= 0 and percentage < 100:
-            self.task.update_state(
-                state="PROGRESS",
-                meta={
-                    "progress": percentage / 100,
-                },
-            )
+            self._update_state({"progress": percentage / 100})
 
     def _report_progress(self) -> None:
         """Report the progress in the task result."""
@@ -359,15 +236,14 @@ class UserTaskProgress(UserBase):
             progress = self.current_step / self.steps
             if progress < 0 or progress >= 1:
                 progress = -1
-        self.task.update_state(
-            state="PROGRESS",
-            meta={
+        self._update_state(
+            {
                 "current": self.current_step,
                 "total": self.steps,
                 "progress": progress,
                 "title": self.progress_title,
                 "message": self.progress_message,
-            },
+            }
         )
 
     def begin_progress(self, title: str, message: str, steps: int) -> None:
@@ -391,31 +267,6 @@ class UserTaskProgress(UserBase):
         """Prompt the user with a message to select an alternative."""
         # Not needed for Web API
         return True
-
-    def warn(self, title: str, warning: str = "") -> None:
-        """Warn the user."""
-
-    def notify_error(self, title: str, error: str = "") -> None:
-        """Notify the user of an error."""
-        abort_with_message(HTTPStatus.INTERNAL_SERVER_ERROR, f"{title}\n\n{error}")
-
-    def notify_db_error(self, error: str) -> None:
-        """Notify the user of a DB error."""
-        self.notify_error(title="Low level database corruption detected", error=error)
-
-    def notify_db_repair(self, error: str) -> None:
-        """Notify the user their DB might need repair."""
-        self.notify_error(title="Error detected in database.", error=error)
-
-    def info(self, msg1, infotext, parent=None, monospaced=False):
-        """Displays information to the user."""
-
-
-def _sanitize_media_patched(db, media):
-    """Patched sanitize_media function."""
-    obj = sanitize_media(db, media)
-    obj.set_checksum(media.get_checksum())
-    return obj
 
 
 def get_db_manager(tree: str | None) -> WebDbManager:
@@ -463,7 +314,7 @@ def get_db_outside_request(
     Called before every request.
 
     If a user is not authorized to view private records,
-    returns a proxy DB instance.
+    returns a `RestrictedDb` instance.
 
     If `readonly` is false, locks the database during the request.
     """
@@ -477,35 +328,59 @@ def get_db_outside_request(
         )
     if not view_private:
         if not readonly:
-            # requesting write access on a private proxy DB is impossible & forbidden!
+            # write access to a restricted DB is impossible & forbidden!
             abort_with_message(
-                HTTPStatus.FORBIDDEN, "Cannot write to a private proxy database"
+                HTTPStatus.FORBIDDEN, "Cannot write to a restricted database"
             )
         # if we're not authorized to view private records,
-        # return a proxy DB instead of the real one
-        return ModifiedPrivateProxyDb(dbstate.db)
+        # return a restricted DB instead of the real one
+        return RestrictedDb(dbstate.db, AccessPolicy(view_private=False))
     return dbstate.db
 
 
-def close_db(db_handle: DbReadBase) -> None:
-    """Close the connection to the database including the undo log."""
-    writable = not db_handle.readonly
-    tree = os.path.basename(db_handle.get_save_path()) if writable else None
-    undo = (
-        db_handle.basedb.undodb
-        if isinstance(db_handle, ProxyDbBase)
-        else db_handle.undodb
-    )
-    from .tree_updates import tree_updates_url
+def close_db(db_handle: DbReadBase, update: bool = True) -> None:
+    """Close the connection to the database including the undo log.
 
-    summary = (
-        undo.change_summary()
-        if writable and has_app_context() and tree_updates_url()
-        else []
-    )
-    db_handle.close()
-    undo.close()
-    if writable and has_app_context():
+    If `update` is false, state that Gramps keeps in memory and writes on
+    closing, e.g. custom types, is discarded.
+
+    Closing a writable database publishes a tree update (see `tree_updates`),
+    unless `update` is false, as for a dry run, which changes nothing.
+    """
+    if isinstance(db_handle, RestrictedDb):
+        # read-only, so there is nothing to discard; closes the undo log, too
+        db_handle.close()
+        return
+    basedb = db_handle.basedb if isinstance(db_handle, ProxyDbBase) else db_handle
+    undo = basedb.undodb
+    publish = update and not db_handle.readonly and has_app_context()
+    tree = os.path.basename(basedb.get_save_path()) if publish else None
+    summary = []
+    if publish:
+        from .tree_updates import tree_updates_url
+
+        if tree_updates_url():
+            # counted before the undo log is closed
+            summary = undo.change_summary()
+    try:
+        basedb.close(update=update)
+    except Exception:
+        # DbGeneric.close() saves the metadata before it closes the connection.
+        # If saving fails, e.g. with "database is locked", the connection would
+        # stay open and keep its lock, and every later write would fail.
+        dbapi = getattr(basedb, "dbapi", None)
+        if dbapi is not None:
+            # End the failed transaction first: on Python 3.11, close() alone
+            # leaves its lock held while the failed statement is pending.
+            try:
+                dbapi.rollback()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            dbapi.close()
+        raise
+    finally:
+        undo.close()
+    if publish:
         from .tree_updates import publish_tree_update
 
         publish_tree_update(tree, undo.user_id, summary)
@@ -517,7 +392,7 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
     Called before every request.
 
     If a user is not authorized to view private records,
-    returns a proxy DB instance.
+    returns a `RestrictedDb` instance.
 
     If `readonly` is false, locks the database during the request.
     """
@@ -538,11 +413,13 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
 
     if not view_private:
         if not readonly:
-            # requesting write access on a private proxy DB is impossible & forbidden!
+            # write access to a restricted DB is impossible & forbidden!
             abort_with_message(
-                HTTPStatus.FORBIDDEN, "Cannot write to a private proxy database"
+                HTTPStatus.FORBIDDEN, "Cannot write to a restricted database"
             )
-        return ModifiedPrivateProxyDb(g.db)
+        # g.db was opened with view_private=False, so it is a restricted
+        # database already and must not be wrapped again
+        return g.db
 
     if not readonly and "db_write" not in g:
         # A mutation often reads an object before asking for a writable
@@ -555,8 +432,6 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
             close_db(db)
 
         _acquire_tree_write_lock(tree)
-        # cache the DbState instance for the duration of
-        # the request
         # cache the db instance for the duration of
         # the request
         try:
@@ -575,10 +450,51 @@ def get_db_handle(readonly: bool = True) -> DbReadBase:
     return g.db
 
 
+class _DateFormatLocale:
+    """Delegate a locale with a request-specific date displayer.
+
+    GrampsLocale instances are cached, so changing their displayer would leak
+    the requested format into other requests.
+    """
+
+    def __init__(self, base: GrampsLocale, date_format: int) -> None:
+        self._base = base
+        base_date_displayer = base.date_displayer
+        self.date_displayer = type(base_date_displayer)(date_format, blocale=base)
+        # Preserve the locale pattern if Gramps normalized its locale code.
+        self.date_displayer.dhformat = base_date_displayer.dhformat
+
+    def get_date(self, date: Any) -> str:
+        return self.date_displayer.display(date)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 def get_locale_for_language(
-    language: Optional[str], default: bool = False
-) -> GrampsLocale:
-    """Get GrampsLocale set to specified language."""
+    language: Optional[str],
+    default: bool = False,
+    date_format: Optional[int] = None,
+) -> Optional[GrampsLocale]:
+    """Get a GrampsLocale for a language, optionally with a date format.
+
+    Args:
+        language: Language code recognized by Gramps (for example, ``"de"``).
+            If it is None or unavailable, no locale is created from it.
+        default: If True and no locale was found for ``language``, use the
+            server's default locale (``GRAMPS_LOCALE``); otherwise return None.
+        date_format: Index of the date format in the selected locale's
+            ``date_displayer.formats``. If None, leave date formatting unchanged.
+            Ignored if no locale is available.
+
+    Returns:
+        The selected locale, or None if no locale was found and ``default`` is
+        False.
+
+    Aborts with HTTP 422 if ``date_format`` is outside the selected locale's
+    available formats.
+    """
+    locale = None
     if language is not None:
         catalog = GRAMPS_LOCALE.get_language_dict()
         for entry in catalog:
@@ -587,10 +503,15 @@ def get_locale_for_language(
                 locale_code = LOCALE_MAP.get(language, language)
                 if "UTF" not in locale_code.upper():
                     locale_code = f"{locale_code}.UTF-8"
-                return GrampsLocale(lang=locale_code)
-    if default:
-        return GRAMPS_LOCALE
-    return None
+                locale = GrampsLocale(lang=locale_code)
+                break
+    if locale is None and default:
+        locale = GRAMPS_LOCALE
+    if locale is not None and date_format is not None:
+        if date_format < 0 or date_format >= len(locale.date_displayer.formats):
+            abort_with_message(422, f"Invalid date_format for locale: {date_format}")
+        locale = _DateFormatLocale(locale, date_format)
+    return locale
 
 
 def get_buffer_for_file(filename: str, delete=True, not_found=False) -> BinaryIO:
@@ -806,6 +727,7 @@ def check_quota_people(
         usage_dict = get_tree_usage(tree)
     assert usage_dict is not None, "Unexpected error while looking up usage data."
     usage = usage_dict["usage_people"]
+    assert usage is not None, "Unexpected error while looking up usage data."
     quota = usage_dict.get("quota_people")
     if quota is None:
         return
@@ -842,9 +764,33 @@ def check_quota_ai(requested: int, tree: str | None = None) -> None:
         abort_with_message(405, "Not allowed by AI quota")
 
 
-def abort_with_message(status: int, message: str) -> NoReturn:
-    """Abort with a JSON response."""
-    payload = {"error": {"code": status, "message": message}}
+@contextmanager
+def remove_file_on_error(file_path: str) -> Iterator[None]:
+    """Remove an uploaded file if handing it to a task fails.
+
+    A task that is rejected (e.g. because the tree is locked) or fails to be
+    dispatched never runs, so the cleanup it would do never happens.
+    """
+    try:
+        yield
+    except BaseException:
+        if os.path.isfile(file_path):
+            os.remove(file_path)
+        raise
+
+
+def abort_with_message(
+    status: int,
+    message: str,
+    error_type: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> NoReturn:
+    """Abort with a JSON response, adding ``extra`` to the error body."""
+    error_body: dict[str, Any] = {"code": status, "message": message}
+    if error_type is not None:
+        error_body["type"] = error_type
+    error_body.update(extra or {})
+    payload = {"error": error_body}
     response = Response(
         response=json.dumps(payload),
         status=status,
@@ -879,15 +825,21 @@ def get_total_number_of_objects(db_handle: DbReadBase):
     )
 
 
-def get_object_timestamps(db_handle: DbReadBase):
-    """Get a dictionary with change timestamps of all objects in the DB."""
-    d: dict[str, set[tuple[int, float | int]]] = {}
+def get_object_timestamps(
+    db_handle: DbReadBase,
+) -> dict[str, set[tuple[str, float | int]]]:
+    """Get change timestamps of all objects in the DB.
+
+    Returns a dictionary keyed by class name with sets of (handle, change
+    timestamp) tuples.
+    """
+    d: dict[str, set[tuple[str, float | int]]] = {}
     for class_name in PRIMARY_GRAMPS_OBJECTS:
         d[class_name] = set()
         iter_method = db_handle.method("iter_%s_handles", class_name)
         assert iter_method is not None, f"Method iter_{class_name}_handles not found"
+        query_method = db_handle.method("get_%s_from_handle", class_name)
         for handle in iter_method():
-            query_method = db_handle.method("get_%s_from_handle", class_name)
             obj = query_method(handle)
             d[class_name].add((handle, obj.change))
     return d

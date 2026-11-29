@@ -25,7 +25,6 @@ import os
 import shutil
 import tempfile
 from contextlib import contextmanager
-from importlib.resources import as_file, files
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Union
 
@@ -56,12 +55,47 @@ def abort_on_image_errors() -> Iterator[None]:
         abort_with_message(422, "Image file is corrupt or truncated")
 
 
+def _fix_xmp(image: ImageType) -> None:
+    """Make sure XMP metadata is bytes, as `Image.getexif` assumes.
+
+    TIFF files can store XMP as text or numbers, which makes Pillow raise a
+    `TypeError` when it looks for an orientation in it.
+    """
+    xmp = image.info.get("xmp")
+    # Pillow < 11.3 wraps a single TIFF value in a tuple
+    if isinstance(xmp, tuple) and len(xmp) == 1:
+        xmp = xmp[0]
+        image.info["xmp"] = xmp
+    if xmp is None or isinstance(xmp, bytes):
+        return
+    if isinstance(xmp, str):
+        image.info["xmp"] = xmp.encode()
+    else:
+        del image.info["xmp"]
+
+
+def exif_transpose(image: ImageType) -> ImageType:
+    """Rotate the image in place according to its EXIF orientation and return it.
+
+    Pillow's default returns a full copy even when no rotation is needed.
+    """
+    _fix_xmp(image)
+    ImageOps.exif_transpose(image, in_place=True)
+    return image
+
+
 def open_image(fp: Union[BinaryIO, FilenameOrPath]) -> ImageType:
     """Open an image, decoding it eagerly so that corrupt data fails here."""
     with abort_on_image_errors():
         image = Image.open(fp)
+        # loading a TIFF reads its orientation, so this has to happen first
+        _fix_xmp(image)
         image.load()
         return image
+
+
+# part of the thumbnail cache key for PDFs; bump whenever their rendering changes
+PDF_RENDER_VERSION = 2
 
 
 def image_thumbnail(image: ImageType, size: int, square: bool = False) -> ImageType:
@@ -69,8 +103,7 @@ def image_thumbnail(image: ImageType, size: int, square: bool = False) -> ImageT
 
     If `square` is true, the image is cropped to a centered square.
     """
-    img = ImageOps.exif_transpose(image)
-    assert img is not None, "img is None"  # for type checker. Can't happen in practice.
+    img = exif_transpose(image)
     if square:
         # don't enlarge image: square size is at most shorter (!) side's length
         size_orig = min(img.size)
@@ -111,8 +144,7 @@ def crop_image(
     """
     # Apply EXIF orientation before cropping so that the percentage coordinates
     # (which are defined in display/viewing space) map to the correct pixels.
-    image = ImageOps.exif_transpose(image)
-    assert image is not None  # for type checker
+    image = exif_transpose(image)
     width, height = image.size
     x1_abs = x1 * width / 100
     x2_abs = x2 * width / 100
@@ -129,18 +161,41 @@ def crop_image(
 def save_image_buffer(image: ImageType, fmt="AVIF") -> BinaryIO:
     """Save an image to a binary buffer."""
     buffer = io.BytesIO()
-    if image.mode in ("L", "CMYK") and image.info.get("icc_profile"):
-        image = ImageCms.profileToProfile(
-            image,
-            ImageCms.ImageCmsProfile(io.BytesIO(image.info["icc_profile"])),
-            ImageCms.createProfile("sRGB"),
-            outputMode="RGB",
-        )
     supports_alpha = fmt.upper() in ("AVIF", "PNG", "WEBP")
     if image.mode == "RGBA" and not supports_alpha:
         image = image.convert("RGB")
     elif image.mode not in ("RGB", "RGBA"):
-        image = image.convert("RGB")
+        if image.mode in ("L", "CMYK") and image.info.get("icc_profile"):
+            # `convert("RGB")` changes the pixel mode but keeps the source
+            # ICC profile as-is, which is invalid for RGB output and gets
+            # embedded verbatim on save, producing files some decoders
+            # (e.g. Chrome for AVIF) refuse to open. A CMYK image is
+            # converted through its profile as well, to keep its colours.
+            try:
+                source_profile = ImageCms.ImageCmsProfile(
+                    io.BytesIO(image.info["icc_profile"])
+                )
+                transformed_image = ImageCms.profileToProfile(
+                    image,
+                    source_profile,
+                    ImageCms.createProfile("sRGB"),
+                    outputMode="RGB",
+                )
+                # `profileToProfile()` only returns `None` when called with
+                # `inPlace=True`, which we don't do here.
+                assert transformed_image is not None
+                image = transformed_image
+            except ImageCms.PyCMSError:
+                # The embedded profile is untrusted (uploaded) data: it can be
+                # malformed enough to open but still fail to build a color
+                # transform. Fall back to an uncolor-managed conversion rather
+                # than crashing.
+                image = image.convert("RGB")
+                image.info.pop("icc_profile", None)
+        else:
+            image = image.convert("RGB")
+            # the profile (if any) belonged to the previous color space
+            image.info.pop("icc_profile", None)
     image.save(buffer, format=fmt)
     buffer.seek(0)
     return buffer
@@ -219,6 +274,8 @@ class ThumbnailHandler:
                 last_page=1,
                 use_cropbox=True,
                 dpi=100,
+                # a single number scales the longer side, keeping the page's
+                # shape; a (width, height) pair would stretch it to that size
                 size=min(size, 2000),
                 timeout=60,
             )
@@ -274,7 +331,10 @@ class ThumbnailHandler:
 
         If `square` is true, the image is cropped to a centered square.
         """
-        img = self.get_image(pdf_size=size)
+        # A PDF page is rendered no larger than needed. A square thumbnail is
+        # cropped to the page's shorter side, so render it larger: twice the
+        # size covers pages up to an aspect ratio of 2.
+        img = self.get_image(pdf_size=2 * size if square else size)
         img = image_thumbnail(image=img, size=size, square=square)
         return save_image_buffer(img, fmt=fmt)
 
@@ -401,8 +461,7 @@ def get_map_tile(
     Source image assumed equirectangular (linear lat/lon → pixel).
     Destination tile uses Web Mercator for correct geographic placement.
     """
-    image = ImageOps.exif_transpose(image)
-    assert image is not None
+    image = exif_transpose(image)
 
     img_lat_min, img_lon_min = bounds[0]
     img_lat_max, img_lon_max = bounds[1]
@@ -452,48 +511,3 @@ def get_map_tile(
     tile_img.paste(crop, (dst_x1, dst_y1), crop)
 
     return save_image_buffer(tile_img, fmt="PNG")
-
-
-def detect_faces(stream: BinaryIO) -> list[tuple[float, float, float, float]]:
-    """Detect faces in an image (stream) using YuNet."""
-    # Read the image from the input stream
-    import cv2
-    import numpy as np
-
-    file_bytes = np.asarray(bytearray(stream.read()), dtype=np.uint8)
-    cv_image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    if cv_image is None:
-        abort_with_message(422, "File is not a valid image file")
-
-    # Load the YuNet model
-    ref = files("gramps_webapi") / "data/face_detection_yunet_2023mar.onnx"
-    with as_file(ref) as model_path:
-        face_detector = cv2.FaceDetectorYN.create(
-            str(model_path), "", (320, 320), score_threshold=0.5
-        )
-
-    # Set input image size for YuNet
-    height, width, _ = cv_image.shape
-    face_detector.setInputSize((width, height))
-
-    # Detect faces
-    faces = face_detector.detect(cv_image)
-
-    # Check if any faces are detected
-    if faces[1] is None:
-        return []
-
-    # Extract and normalize face bounding boxes
-    detected_faces = []
-    for face in faces[1]:
-        x, y, w, h = map(float, np.asarray(face)[:4])
-        detected_faces.append(
-            (
-                100 * x / width,
-                100 * y / height,
-                100 * (x + w) / width,
-                100 * (y + h) / height,
-            )
-        )
-
-    return detected_faces

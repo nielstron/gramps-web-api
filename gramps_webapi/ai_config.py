@@ -25,7 +25,10 @@ def get_ai_config() -> dict:
     config["LLM_API_KEY"] = current_app.config.get("LLM_API_KEY") or os.environ.get(
         "OPENAI_API_KEY"
     )
-    stored = config_get("AI_SETTINGS")
+    # Bare Flask apps in tests have no user database to hold runtime settings.
+    stored = (
+        config_get("AI_SETTINGS") if "sqlalchemy" in current_app.extensions else None
+    )
     if stored is not None:
         config.update(json.loads(stored))
     return config

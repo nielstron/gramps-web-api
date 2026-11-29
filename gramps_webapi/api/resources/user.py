@@ -27,7 +27,7 @@ from typing import Optional, Tuple
 import sqlalchemy as sa
 from flask import abort, current_app, jsonify, render_template, request
 from flask_jwt_extended import create_access_token, get_jwt, get_jwt_identity
-from marshmallow import Schema
+from marshmallow import Schema, validate
 from webargs import fields
 
 from ...auth import (
@@ -36,18 +36,20 @@ from ...auth import (
     add_users,
     authorized,
     delete_user,
-    get_all_user_details,
     get_guid,
     get_name,
     get_number_users,
     get_pwhash,
+    get_role,
     get_user_details,
+    get_user_details_page,
     get_user_oidc_accounts,
     get_user_settings,
     modify_user,
     set_user_settings,
     user_db,
 )
+from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
 from ...auth.const import (
     CLAIM_LIMITED_SCOPE,
     PERM_ADD_OTHER_TREE_USER,
@@ -73,7 +75,6 @@ from ...auth.const import (
     SCOPE_CREATE_OWNER,
     SCOPE_RESET_PW,
 )
-from ...auth.oidc_helpers import is_oidc_enabled
 from ...auth.passwords import PASSWORD_DISABLED
 from ...const import TREE_MULTI
 from ..auth import has_permissions, require_permissions
@@ -95,6 +96,8 @@ from ..util import (
     tree_exists,
 )
 from . import LimitedScopeProtectedResource, ProtectedResource, Resource
+from .schemas import RegistrationConfigSchema, UserSchema
+from .token import get_tokens, get_tree_id_and_permissions
 
 
 def is_own_user(user_id) -> bool:
@@ -126,6 +129,49 @@ def abort_if_last_owner(user_name: str, message: str) -> None:
     abort_with_message(405, message)
 
 
+def abort_if_higher_role(user_id: str) -> None:
+    """Abort if the user has a higher role than the user making the request.
+
+    Otherwise an owner could, for instance, change a site admin's e-mail
+    address and take over the account with a password reset.
+
+    Both users are looked up by GUID, since a name can change concurrently,
+    and a user that cannot be found is refused.
+    """
+    try:
+        role = get_role(str(user_id))
+        own_role = get_role(get_jwt_identity())
+    except ValueError:
+        abort_with_message(403, "Not allowed to modify a user with a higher role")
+    if role > own_role:
+        abort_with_message(403, "Not allowed to modify a user with a higher role")
+
+
+def abort_unless_lower_role(user_id: str) -> None:
+    """Abort unless the user has a strictly lower role than the requester.
+
+    Stricter than `abort_if_higher_role`, for setting another user's password
+    without their old one, which lets the requester sign in as that user.
+    """
+    message = "Not allowed to set the password of a user with an equal or higher role"
+    try:
+        role = get_role(str(user_id))
+        own_role = get_role(get_jwt_identity())
+    except ValueError:
+        abort_with_message(403, message)
+    if role >= own_role:
+        abort_with_message(403, message)
+
+
+def abort_if_local_auth_disabled() -> None:
+    """Abort if local authentication is disabled.
+
+    For endpoints that set a password: it could never be used to log in.
+    """
+    if is_local_auth_disabled():
+        abort_with_message(405, "Local authentication is disabled")
+
+
 class UserChangeBase(ProtectedResource):
     """Base class for user change endpoints."""
 
@@ -152,6 +198,7 @@ class UserChangeBase(ProtectedResource):
             else:
                 require_permissions([PERM_EDIT_OTHER_TREE_USER])
                 other_tree = True
+            abort_if_higher_role(user_id)
         return user_name, other_tree
 
 
@@ -161,6 +208,33 @@ class UsersListArgsSchema(Schema):
     user_id = fields.UUID(
         load_default=None,
         metadata={"description": "Filter to a single user by their UUID."},
+    )
+    tree = fields.Str(
+        load_default=None,
+        metadata={
+            "description": "Filter to the users of a single tree by its tree ID."
+            " Filtering by a tree other than one's own requires site admin"
+            " permissions."
+        },
+    )
+    role = fields.DelimitedList(
+        fields.Int(),
+        metadata={
+            "description": "Filter to users having any of these integer role IDs,"
+            " e.g. `-2,-1` for unconfirmed and disabled accounts."
+        },
+    )
+    page = fields.Integer(
+        validate=validate.Range(min=1),
+        metadata={
+            "description": "Page number of the result subset to return."
+            " If omitted, all results are returned."
+        },
+    )
+    pagesize = fields.Integer(
+        load_default=20,
+        validate=validate.Range(min=1),
+        metadata={"description": "Number of users per page when pagination is active."},
     )
 
 
@@ -254,7 +328,7 @@ class UserMatchHomePersonResource(ProtectedResource):
 class UsersResource(ProtectedResource):
     """Resource for all users."""
 
-    @api_blueprint.response(200, Schema(many=True))
+    @api_blueprint.response(200, UserSchema(many=True))
     @api_blueprint.arguments(UsersListArgsSchema, location="query")
     def get(self, args):
         """Get users' details."""
@@ -262,35 +336,42 @@ class UsersResource(ProtectedResource):
         include_oidc = is_oidc_enabled()
 
         if has_permissions([PERM_VIEW_OTHER_TREE_USER]):
-            # return all users from all trees
-            details = get_all_user_details(
-                tree=None, all_trees=True, include_oidc_accounts=include_oidc
-            )
+            if args["tree"] is not None:
+                # checked only here, so that users without access to other
+                # trees cannot probe which tree IDs exist
+                if not tree_exists(args["tree"]):
+                    abort_with_message(422, "Tree does not exist")
+                # return only the requested tree's users; treeless site admins
+                # belong to no tree, so they are not part of the result
+                scope = {"tree": args["tree"]}
+            else:
+                # return all users from all trees
+                scope = {"tree": None, "all_trees": True}
         else:
             require_permissions([PERM_VIEW_OTHER_USER])
             tree = get_tree_from_jwt()
+            if args["tree"] is not None and args["tree"] != tree:
+                abort_with_message(403, "Not authorized to view other trees' users")
             # return only this tree's users
             # only include treeless users in single-tree setup
             is_single = current_app.config["TREE"] != TREE_MULTI
-            details = get_all_user_details(
-                tree=tree,
-                include_treeless=is_single,
-                include_oidc_accounts=include_oidc,
-            )
+            scope = {"tree": tree, "include_treeless": is_single}
 
-        if args["user_id"] is not None:
-            # Filter in Python against the already permission-scoped list so
-            # tree/permission boundaries are always respected.
-            target = user_db.session.get(User, args["user_id"])
-            if target is None:
-                details = []
-            else:
-                details = [d for d in details if d.get("name") == target.name]
-
-        return (
-            jsonify(details),
-            200,
+        # the filters are applied on top of the permission-scoped query, so
+        # tree/permission boundaries are always respected
+        details, total_count = get_user_details_page(
+            **scope,
+            user_id=args["user_id"],
+            roles=args.get("role"),
+            page=args.get("page"),
+            pagesize=args["pagesize"],
+            include_guid=True,
+            include_oidc_accounts=include_oidc,
         )
+
+        res = jsonify(details)
+        res.headers.add("X-Total-Count", str(total_count))
+        return res, 200
 
     def post(self):
         """Add one or more users."""
@@ -361,6 +442,15 @@ class UserPutBodyArgs(Schema):
         required=False,
         metadata={"description": "Tree ID the user belongs to."},
     )
+    password = fields.Str(
+        required=False,
+        metadata={
+            "description": "A new password for another user, set without their old"
+            " one. Only for a user with a strictly lower role than yours, and not"
+            " for your own user (use the password change endpoint). Ends all of"
+            " the user's sessions."
+        },
+    )
 
 
 class UserPostBodyArgs(Schema):
@@ -391,12 +481,11 @@ class UserPostBodyArgs(Schema):
 class UserResource(UserChangeBase):
     """Resource for a single user."""
 
-    @api_blueprint.response(200, Schema())
+    @api_blueprint.response(200, UserSchema())
     def get(self, user_name: str):
         """Get a user's details."""
         own_user = user_name == "-"
-        if user_name == "-":
-            # own user
+        if own_user:
             user_id = get_jwt_identity()
             try:
                 user_name = get_name(user_id)
@@ -404,7 +493,8 @@ class UserResource(UserChangeBase):
                 abort_with_message(401, "User not found for token ID")
         else:
             require_permissions([PERM_VIEW_OTHER_USER])
-        if user_name != "_" and not has_permissions([PERM_VIEW_OTHER_TREE_USER]):
+        # viewing one's own details never crosses a tree boundary
+        if not own_user and not has_permissions([PERM_VIEW_OTHER_TREE_USER]):
             # check if this is our tree
             try:
                 user_id = get_guid(user_name)
@@ -415,7 +505,7 @@ class UserResource(UserChangeBase):
             if source_tree is None or source_tree != destination_tree:
                 # user lives in other tree, not allowed to view
                 abort_with_message(403, "Not authorized to view other users' details")
-        details = get_user_details(user_name)
+        details = get_user_details(user_name, include_guid=True)
         if details is None:
             # user does not exist
             abort_with_message(404, "User does not exist")
@@ -434,8 +524,24 @@ class UserResource(UserChangeBase):
 
     @api_blueprint.arguments(UserPutBodyArgs, location="json")
     def put(self, args, user_name: str):
-        """Update a user's details."""
+        """Update a user's details.
+
+        With `password`, sets another user's password without their old one,
+        for example a service account's, and ends all of their sessions. The
+        response never carries the password.
+        """
         user_name, other_tree = self.prepare_edit(user_name)
+
+        if "password" in args:
+            user_id = get_guid(user_name)
+            if is_own_user(user_id):
+                abort_with_message(
+                    400, "Use the password change endpoint for your own password"
+                )
+            abort_if_local_auth_disabled()
+            if not args["password"]:
+                abort_with_message(400, "Empty password provided")
+            abort_unless_lower_role(user_id)
 
         if "name_new" in args:
             new_name = args["name_new"].strip()
@@ -493,6 +599,7 @@ class UserResource(UserChangeBase):
             modify_user(
                 name=user_name,
                 name_new=args.get("name_new"),
+                password=args.get("password"),
                 email=args.get("email"),
                 fullname=args.get("full_name"),
                 role=args.get("role"),
@@ -507,6 +614,7 @@ class UserResource(UserChangeBase):
         if user_name == "-":
             # Adding a new user does not make sense for "own" user
             abort(404)
+        abort_if_local_auth_disabled()
         if args["role"] >= ROLE_ADMIN:
             # only admins can create new admin users
             require_permissions([PERM_MAKE_ADMIN])
@@ -555,6 +663,7 @@ class UserResource(UserChangeBase):
             require_permissions([PERM_DEL_USER])
         else:
             require_permissions([PERM_DEL_OTHER_TREE_USER])
+        abort_if_higher_role(user_id)
         if is_own_user(user_id):
             # deleting oneself by name (deleting "-" is refused above): refuse
             # if this would leave the tree without an owner
@@ -587,24 +696,56 @@ class UserRegisterBodyArgs(Schema):
     )
 
 
+def is_registration_disabled(tree: Optional[str]) -> bool:
+    """Check if the registration is disabled.
+
+    Without a tree, owners of any tree count.
+    """
+    if current_app.config["REGISTRATION_DISABLED"]:
+        return True
+    # without local authentication, a registered user could never log in
+    if is_local_auth_disabled():
+        return True
+    # check if there are tree owners or, in a single-tree setup,
+    # tree admins
+    if current_app.config["TREE"] == TREE_MULTI:
+        roles = [ROLE_OWNER]
+    else:
+        roles = [ROLE_OWNER, ROLE_ADMIN]
+    if get_number_users(tree=tree, roles=roles) == 0:
+        # no users authorized to enable new accounts:
+        # registration disabled
+        return True
+    return False
+
+
+class RegistrationConfigQueryArgs(Schema):
+    """Query arguments for GET /register/config/."""
+
+    tree = fields.Str(
+        required=False,
+        metadata={"description": "Tree ID the user would register for."},
+    )
+
+
+class RegistrationConfigResource(Resource):
+    """Resource telling clients whether registration is possible."""
+
+    @limiter.limit("60/minute")
+    @api_blueprint.response(200, RegistrationConfigSchema())
+    @api_blueprint.arguments(RegistrationConfigQueryArgs, location="query")
+    def get(self, args):
+        """Get whether new users can register.
+
+        Gives the same answer as a registration attempt would: an unknown
+        tree is reported as disabled rather than as an error, so that the
+        endpoint does not reveal which trees exist.
+        """
+        return {"enabled": not is_registration_disabled(tree=args.get("tree"))}
+
+
 class UserRegisterResource(Resource):
     """Resource for registering a new user."""
-
-    def _is_disabled(self, tree: Optional[str]) -> bool:
-        """Check if the registration is disabled."""
-        if current_app.config["REGISTRATION_DISABLED"]:
-            return True
-        # check if there are tree owners or, in a single-tree setup,
-        # tree admins
-        if current_app.config["TREE"] == TREE_MULTI:
-            roles = [ROLE_OWNER]
-        else:
-            roles = [ROLE_OWNER, ROLE_ADMIN]
-        if get_number_users(tree=tree, roles=roles) == 0:
-            # no users authorized to enable new accounts:
-            # registration disabled
-            return True
-        return False
 
     @limiter.limit("1/second")
     @api_blueprint.arguments(UserRegisterBodyArgs, location="json")
@@ -613,12 +754,14 @@ class UserRegisterResource(Resource):
         if user_name == "-":
             # Registering a new user does not make sense for "own" user
             abort(404)
+        # do not allow registration if no tree owner account exists!
+        # Checked before the tree argument, so that a disabled registration
+        # returns 405 in every setup. Without a tree, owners of any tree count.
+        if is_registration_disabled(tree=args.get("tree")):
+            abort_with_message(405, "Registration is disabled")
         if not args.get("tree") and current_app.config["TREE"] == TREE_MULTI:
             # if multi-tree is enabled, tree is required
             abort_with_message(422, "tree is required")
-        # do not allow registration if no tree owner account exists!
-        if self._is_disabled(tree=args.get("tree")):
-            abort_with_message(405, "Registration is disabled")
         if (
             "tree" in args
             and current_app.config["TREE"] != TREE_MULTI
@@ -688,6 +831,7 @@ class UserCreateOwnerResource(LimitedScopeProtectedResource):
         if user_name == "-":
             # User name - is not allowed
             abort(404)
+        abort_if_local_auth_disabled()
         claims = get_jwt()
         if "tree" in args and not tree_exists(args["tree"]):
             abort_with_message(422, "Tree does not exist")
@@ -748,21 +892,62 @@ class UserChangePasswordBodyArgs(Schema):
     )
 
 
+class UserChangePasswordResponseSchema(Schema):
+    """Response schema for POST /users/<user_name>/password/change."""
+
+    access_token = fields.Str(
+        metadata={
+            "description": "A new JWT access token. Only present when users "
+            "change their own password."
+        },
+    )
+    refresh_token = fields.Str(
+        metadata={
+            "description": "A new JWT refresh token. Only present when users "
+            "change their own password."
+        },
+    )
+
+
 class UserChangePasswordResource(UserChangeBase):
     """Resource for changing a user password."""
 
+    @api_blueprint.response(201, UserChangePasswordResponseSchema)
     @api_blueprint.arguments(UserChangePasswordBodyArgs, location="json")
     def post(self, args, user_name: str):
-        """Post new password."""
+        """Post new password.
+
+        A new password ends every existing session of the user. When users
+        change their own password, the response carries a new access and
+        refresh token so that this session continues; otherwise it is empty.
+        """
+        abort_if_local_auth_disabled()
         user_name, _ = self.prepare_edit(user_name)
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
-        if get_pwhash(user_name) != PASSWORD_DISABLED and not authorized(
-            user_name, args["old_password"] or ""
-        ):
+        user_id = get_guid(user_name)
+        if get_pwhash(user_name) == PASSWORD_DISABLED:
+            # A passwordless account (e.g. from an invitation) has no old
+            # password to check. Setting somebody else's password without it
+            # lets the requester sign in as them, so, as for `password` in
+            # PUT /users/<name>/, only for a user with a strictly lower role.
+            if not is_own_user(user_id):
+                abort_unless_lower_role(user_id)
+        elif not authorized(user_name, args["old_password"] or ""):
             abort_with_message(403, "Old password incorrect")
         modify_user(name=user_name, password=args["new_password"])
-        return "", 201
+        if not is_own_user(user_id):
+            return {}, 201
+        tree_id, permissions = get_tree_id_and_permissions(
+            user_id=str(user_id), username=user_name
+        )
+        tokens = get_tokens(
+            user_id=str(user_id),
+            permissions=permissions,
+            tree_id=tree_id,
+            include_refresh=True,
+        )
+        return tokens, 201
 
 
 class UserTriggerResetPasswordResource(Resource):
@@ -771,6 +956,7 @@ class UserTriggerResetPasswordResource(Resource):
     @limiter.limit("1/second")
     def post(self, user_name):
         """Post username to initiate the password reset."""
+        abort_if_local_auth_disabled()
         if user_name == "-":
             return "", 201
         details = get_user_details(user_name)
@@ -818,6 +1004,7 @@ class UserResetPasswordResource(LimitedScopeProtectedResource):
     @api_blueprint.arguments(UserResetPasswordBodyArgs, location="json")
     def post(self, args):
         """Post new password."""
+        abort_if_local_auth_disabled()
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
         claims = get_jwt()
@@ -839,6 +1026,7 @@ class UserResetPasswordResource(LimitedScopeProtectedResource):
 
     def get(self):
         """Reset password form."""
+        abort_if_local_auth_disabled()
         user_id = get_jwt_identity()
         try:
             username = get_name(user_id)

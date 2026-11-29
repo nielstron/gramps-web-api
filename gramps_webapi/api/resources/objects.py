@@ -17,7 +17,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 #
 
-"""Object creation API resource."""
+"""Bulk object API resources: create, delete and edit."""
 
 import json
 from typing import Sequence
@@ -46,8 +46,11 @@ from ..blueprint import api_blueprint
 from ..tasks import (
     AsyncResult,
     delete_objects,
+    delete_objects_by_handle_task,
+    edit_objects_by_handle_task,
     make_task_response,
     run_task,
+    update_media_usage_task,
     update_search_indices_from_transaction,
 )
 from ..util import (
@@ -59,8 +62,14 @@ from ..util import (
     update_usage_people,
 )
 from . import FreshProtectedResource, ProtectedResource
+from .bulk_edit import edit_objects_by_handle, validate_edit_operations
 from .delete import delete_objects_by_handle, remove_deleted_from_search_indices
-from .schemas import TaskReferenceSchema, TransactionSchema
+from .schemas import (
+    EditObjectsByHandleArgs,
+    EditObjectsByHandleQueryArgs,
+    TaskReferenceSchema,
+    TransactionSchema,
+)
 from .util import add_object, fix_object_dict, transaction_to_json, validate_object_dict
 
 
@@ -175,25 +184,57 @@ class DeleteObjectsByHandleArgs(Schema):
     )
 
 
+class DeleteObjectsByHandleQueryArgs(Schema):
+    """Query arguments for POST /objects/delete-by-handle."""
+
+    background = fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": "If true and Celery is configured, delete the objects in the background and return HTTP 202. Use this for anything but a few objects.",
+        },
+    )
+
+
 class DeleteObjectsByHandleResource(ProtectedResource):
     """Resource for deleting specific objects of one type by handle."""
 
     @api_blueprint.response(200, TransactionSchema(many=True))
+    @api_blueprint.arguments(DeleteObjectsByHandleQueryArgs, location="query")
     @api_blueprint.arguments(DeleteObjectsByHandleArgs, location="json")
-    def post(self, args) -> ResponseReturnValue:
+    def post(self, query_args, args) -> ResponseReturnValue:
         """Delete the objects."""
         require_permissions([PERM_DEL_OBJ])
+        if query_args["background"]:
+            task = run_task(
+                delete_objects_by_handle_task,
+                tree=get_tree_from_jwt_or_fail(),
+                user_id=get_jwt_identity(),
+                namespace=args["namespace"],
+                handles=args["handles"],
+            )
+            if isinstance(task, AsyncResult):
+                return make_task_response(task)
+            trans_dict = task
+            res = Response(
+                response=json.dumps(trans_dict),
+                status=200,
+                mimetype="application/json",
+            )
+            res.headers.add("X-Total-Count", str(len(trans_dict)))
+            return res
         db_handle = get_db_handle(readonly=False)
         trans_dict = delete_objects_by_handle(
             db_handle=db_handle,
             namespace=args["namespace"],
             handles=args["handles"],
         )
+        tree = get_tree_from_jwt_or_fail()
         if args["namespace"] == GRAMPS_OBJECT_PLURAL["Person"]:
             update_usage_people()
-        tree = get_tree_from_jwt_or_fail()
+        elif args["namespace"] == GRAMPS_OBJECT_PLURAL["Media"]:
+            run_task(update_media_usage_task, tree=tree, user_id=get_jwt_identity())
         trans_dict_to_reindex = remove_deleted_from_search_indices(tree, trans_dict)
-        # additions/updates require (re)computing embeddings: do it in the background
+        # additions/updates require loading the objects: do it in the background
         if trans_dict_to_reindex:
             run_task(
                 update_search_indices_from_transaction,
@@ -201,6 +242,59 @@ class DeleteObjectsByHandleResource(ProtectedResource):
                 tree=tree,
                 user_id=get_jwt_identity(),
             )
+        res = Response(
+            response=json.dumps(trans_dict),
+            status=200,
+            mimetype="application/json",
+        )
+        res.headers.add("X-Total-Count", str(len(trans_dict)))
+        return res
+
+
+class EditObjectsByHandleResource(ProtectedResource):
+    """Resource for applying the same edits to specific objects of one type."""
+
+    @api_blueprint.response(200, TransactionSchema(many=True))
+    @api_blueprint.arguments(EditObjectsByHandleQueryArgs, location="query")
+    @api_blueprint.arguments(EditObjectsByHandleArgs, location="json")
+    def post(self, query_args, args) -> ResponseReturnValue:
+        """Edit the objects.
+
+        Only objects that actually change are committed, so the returned
+        transaction lists the changed objects only.
+        """
+        require_permissions([PERM_EDIT_OBJ])
+        try:
+            validate_edit_operations(get_db_handle(), args["operations"])
+        except ValueError as exc:
+            abort_with_message(422, str(exc))
+        tree = get_tree_from_jwt_or_fail()
+        if query_args["background"]:
+            task = run_task(
+                edit_objects_by_handle_task,
+                tree=tree,
+                user_id=get_jwt_identity(),
+                namespace=args["namespace"],
+                handles=args["handles"],
+                operations=args["operations"],
+            )
+            if isinstance(task, AsyncResult):
+                return make_task_response(task)
+            trans_dict = task
+        else:
+            trans_dict = edit_objects_by_handle(
+                db_handle=get_db_handle(readonly=False),
+                namespace=args["namespace"],
+                handles=args["handles"],
+                operations=args["operations"],
+            )
+            if trans_dict:
+                run_task(
+                    update_search_indices_from_transaction,
+                    trans_dict=trans_dict,
+                    tree=tree,
+                    user_id=get_jwt_identity(),
+                )
         res = Response(
             response=json.dumps(trans_dict),
             status=200,

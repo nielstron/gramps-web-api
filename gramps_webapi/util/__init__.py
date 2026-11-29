@@ -20,7 +20,13 @@
 """Utility functions."""
 
 import mimetypes
+import os
+from pathlib import Path
 from typing import Optional
+
+from gramps.gen.utils.resourcepath import ResourcePath
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from ..const import MIME_TYPES
 
@@ -43,3 +49,33 @@ def get_type(ext: str) -> Optional[str]:
     # last resort
     typ, enc = mimetypes.guess_type(ext, strict=False)
     return typ
+
+
+def pin_postgres_driver(uri: str) -> str:
+    """Use psycopg2 for a PostgreSQL URL that names no driver.
+
+    SQLAlchemy 2.1 made psycopg (3) the default PostgreSQL driver, but Gramps
+    Web uses psycopg2 everywhere else (search index, PostgreSQL addons). A URL
+    with an explicit driver, e.g. ``postgresql+psycopg://``, is left alone,
+    and so is one SQLAlchemy can't parse, so that it reports the error.
+    """
+    try:
+        url = make_url(uri.strip())
+    except ArgumentError:
+        return uri
+    if url.drivername.lower() != "postgresql":
+        return uri
+    return url.set(drivername="postgresql+psycopg2").render_as_string(
+        hide_password=False
+    )
+
+
+def set_gramps_resources_env() -> None:
+    """Set `GRAMPS_RESOURCES` unless it is set already, as Gramps does on startup.
+
+    Gramps expands `{GRAMPS_RESOURCES}` in paths from the environment, e.g. in
+    the media path of the example tree, which importers resolve. Without it,
+    such an import fails with a `KeyError`.
+    """
+    if "GRAMPS_RESOURCES" not in os.environ:
+        os.environ["GRAMPS_RESOURCES"] = str(Path(ResourcePath().data_dir).parent)

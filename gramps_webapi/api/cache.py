@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from functools import wraps
+from typing import Callable, Collection
 
-from typing import Collection
-
-from flask import current_app, g, request
+from flask import Response, current_app, g, request
 from flask_caching import Cache
 from gramps.gen.errors import HandleError
 
 from gramps_webapi.api.auth import has_permissions
+from gramps_webapi.api.faces import FACE_DETECTION_VERSION
+from gramps_webapi.api.image import PDF_RENDER_VERSION
 from gramps_webapi.api.util import (
     get_db_handle,
     get_db_manager,
@@ -21,7 +23,7 @@ from gramps_webapi.api.util import (
 )
 from gramps_webapi.auth import get_all_user_details
 from gramps_webapi.auth.const import PERM_VIEW_PRIVATE
-from gramps_webapi.const import TREE_MULTI
+from gramps_webapi.const import MIME_PDF, TREE_MULTI
 
 thumbnail_cache = Cache()
 request_cache = Cache()
@@ -60,26 +62,45 @@ def _hash_request_args() -> str:
     return str(arg_hash.hexdigest())
 
 
+def thumbnail_key_suffix(mime: str) -> str:
+    """Return the end of a thumbnail cache key for a media object's MIME type.
+
+    Versioned for PDFs, so that thumbnails from an older renderer aren't used.
+    """
+    if mime == MIME_PDF:
+        return f":avif:pdf-v{PDF_RENDER_VERSION}"
+    return ":avif"
+
+
 def make_cache_key_thumbnails(*args, **kwargs):
     """Make a cache key for thumbnails."""
-    # Hash query args, excluding jwt and checksum (see _hash_request_args).
-
     # Checksum comes from the DB, not the query parameter (which is only a
-    # frontend service worker cache-busting hint and is excluded from arg_hash).
+    # frontend service worker cache-busting hint and is excluded from the key).
     tree = get_tree_from_jwt()
     checksum = g.cached_media.checksum
 
-    return thumbnail_cache_key(tree, checksum, request.path, request.args)
+    return thumbnail_cache_key(
+        tree, checksum, request.path, request.args, mime=g.cached_media.mime
+    )
 
 
-def thumbnail_cache_key(tree, checksum, path, query):
-    """Shared key for authenticated requests and background pre-generation."""
+def thumbnail_cache_key(tree, checksum, path, query, mime: str | None = None):
+    """Shared key for authenticated requests and background pre-generation.
+
+    Ignores the auth token and the frontend's cache-busting hints, and
+    normalizes `square`. Versioned for PDFs (see `thumbnail_key_suffix`), so
+    pre-generation must pass the media object's MIME type to match requests.
+    """
     ignored = {"jwt", "checksum", "thumbnail_version", "square"}
     args = [(k, v) for k, v in query.items() if k not in ignored]
     square = str(query.get("square", "false")).lower() in ("true", "1")
     args.append(("square", str(square).lower()))
     arg_hash = hashlib.md5(str(tuple(sorted(args))).encode()).hexdigest()
-    return checksum + path + arg_hash + get_db_manager(tree).dirname + ":thumbnail-v4"
+    # bump the version whenever thumbnail rendering changes
+    suffix = ":thumbnail-v4"
+    if mime == MIME_PDF:
+        suffix += f":pdf-v{PDF_RENDER_VERSION}"
+    return checksum + path + arg_hash + get_db_manager(tree).dirname + suffix
 
 
 def make_cache_key_request(*args, **kwargs):
@@ -97,6 +118,8 @@ def make_cache_key_request(*args, **kwargs):
         raise ValueError("Database last change timestamp is None")
 
     cache_key = tree_id + str(db_timestamp) + request.path + arg_hash + permission_hash
+    # reused for the ETag by request_cache_decorator
+    g.request_cache_key = cache_key
 
     return cache_key
 
@@ -122,14 +145,59 @@ def skip_cache_missing_media(*args, **kwargs) -> bool:
         g.cached_media = get_db_handle().get_media_from_handle(kwargs["handle"])
     except HandleError:
         return True
-    return False
+    # the private proxy returns None for private objects
+    return g.cached_media is None
 
 
-request_cache_decorator = request_cache.cached(
-    make_cache_key=make_cache_key_request, unless=skip_cache_condition_request
+def is_cacheable_response(rv) -> bool:
+    """Only cache successful responses.
+
+    Since Flask-Caching 2.5.0, an exception raised by `abort()` is cached as
+    well. An error can depend on the server rather than the tree or the file
+    (e.g. an addon or OpenCV that isn't installed yet), so it must not be served
+    until the tree changes, or for good from the thumbnail cache.
+    The view may return something other than a `Response`, e.g. a string.
+    """
+    return getattr(rv, "status_code", 200) < 400
+
+
+_request_cached = request_cache.cached(
+    make_cache_key=make_cache_key_request,
+    unless=skip_cache_condition_request,
+    response_filter=is_cacheable_response,
 )
+
+
+def request_cache_decorator(f: Callable) -> Callable:
+    """Cache the view's response and use the cache key as its ETag.
+
+    A cache key determines the response, so its hash is a valid ETag that,
+    unlike the hash of the body, is known before the view runs.
+    If caching is skipped, the response keeps its body-hash ETag.
+    """
+    cached_f = _request_cached(f)
+
+    @wraps(f)
+    def wrapper(*args, **kwargs):
+        g.pop("request_cache_key", None)
+        rv = cached_f(*args, **kwargs)
+        cache_key = g.pop("request_cache_key", None)
+        if (
+            cache_key
+            and isinstance(rv, Response)
+            and rv.status_code == 200
+            and not getattr(rv, "_has_custom_etag", False)
+        ):
+            rv.set_etag(hashlib.sha256(cache_key.encode()).hexdigest())
+        return rv
+
+    return wrapper
+
+
 thumbnail_cache_decorator = thumbnail_cache.cached(
-    make_cache_key=make_cache_key_thumbnails, unless=skip_cache_missing_media
+    make_cache_key=make_cache_key_thumbnails,
+    unless=skip_cache_missing_media,
+    response_filter=is_cacheable_response,
 )
 
 
@@ -196,7 +264,34 @@ def make_cache_key_tiles(*args, **kwargs):
 
 
 tile_cache_decorator = thumbnail_cache.cached(
-    make_cache_key=make_cache_key_tiles, unless=skip_cache_missing_media
+    make_cache_key=make_cache_key_tiles,
+    unless=skip_cache_missing_media,
+    response_filter=is_cacheable_response,
+)
+
+
+def make_cache_key_face_detection(*args, **kwargs):
+    """Make a cache key for face detection results."""
+    # The result only depends on the file, so key on its checksum rather than
+    # on the tree's last change, and on the detection version so that cached
+    # results are invalidated when the detection changes.
+    arg_hash = _hash_request_args()
+    tree = get_tree_from_jwt()
+    checksum = g.cached_media.checksum
+    dbmgr = get_db_manager(tree)
+    return (
+        checksum
+        + request.path
+        + arg_hash
+        + dbmgr.dirname
+        + f":faces-v{FACE_DETECTION_VERSION}"
+    )
+
+
+face_detection_cache_decorator = thumbnail_cache.cached(
+    make_cache_key=make_cache_key_face_detection,
+    unless=skip_cache_missing_media,
+    response_filter=is_cacheable_response,
 )
 
 

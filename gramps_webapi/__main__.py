@@ -33,12 +33,12 @@ from threading import Thread
 import click
 import waitress  # type: ignore
 
-from .api.search import get_search_indexer, get_semantic_search_indexer
+from .api.search import get_search_indexer
 from .api.tasks import send_email_confirm_email, send_email_reset_password
 from .types import ProgressCallback
 from .api.util import close_db, get_db_manager, list_trees
 from .app import create_app
-from .auth import add_user, delete_user, fill_tree, user_db
+from .auth import add_user, delete_user, fill_tree, get_guid, modify_user, user_db
 from .auth.const import ROLE_ADMIN
 from .const import ENV_CONFIG_FILE, TREE_MULTI
 from .dbmanager import WebDbManager
@@ -207,6 +207,27 @@ def user_add(ctx, name, password, fullname, email, role, tree):
         add_user(name, password, fullname, email, role, tree)
 
 
+@user.command("set-password")
+@click.argument("name")
+@click.password_option(
+    help="The new password. Prompted for (hidden, twice) if not given, so that"
+    " it stays out of the shell history."
+)
+@click.pass_context
+def user_set_password(ctx, name, password):
+    """Set a user's password and end all of their sessions."""
+    app = ctx.obj["app"]
+    if not password:
+        raise click.UsageError("The password must not be empty.")
+    with app.app_context():
+        try:
+            get_guid(name)
+        except ValueError:
+            raise click.ClickException(f"User {name} does not exist.")
+        app.logger.info(f"Setting the password of user {name} ...")
+        modify_user(name=name, password=password)
+
+
 @user.command("delete")
 @click.argument("name")
 @click.pass_context
@@ -241,11 +262,8 @@ def migrate_db(ctx):
 
 @cli.group("search", help="Manage the full-text search index.")
 @click.option("--tree", help="Tree ID", default=None)
-@click.option(
-    "--semantic/--fulltext",
-    help="Semantic rather than full-text search index",
-    default=False,
-)
+# ignored since semantic search was removed, accepted for existing scripts
+@click.option("--semantic/--fulltext", default=False, hidden=True)
 @click.pass_context
 def search(ctx, tree, semantic):
     app = ctx.obj["app"]
@@ -266,13 +284,7 @@ def search(ctx, tree, semantic):
     with app.app_context():
         ctx.obj["db_manager"] = get_db_manager(tree=tree)
         ctx.obj["tree"] = tree
-        ctx.obj["semantic"] = semantic
-        if semantic:
-            # Indexer is created per-subcommand so that index-full can pass
-            # skip_model_check=True while index-incremental keeps the check.
-            ctx.obj["search_indexer"] = None
-        else:
-            ctx.obj["search_indexer"] = get_search_indexer(tree=tree)
+        ctx.obj["search_indexer"] = get_search_indexer(tree=tree)
 
 
 def progress_callback_count_factory(app) -> ProgressCallback:
@@ -300,15 +312,7 @@ def index_full(ctx):
     app = ctx.obj["app"]
     app.logger.info("Rebuilding search index ...")
     db_manager = ctx.obj["db_manager"]
-    if ctx.obj["semantic"]:
-        with app.app_context():
-            # skip_model_check=True: this is the operation that *fixes* a
-            # mismatch, so it must never be blocked by one.
-            indexer = get_semantic_search_indexer(
-                tree=ctx.obj["tree"], skip_model_check=True
-            )
-    else:
-        indexer = ctx.obj["search_indexer"]
+    indexer = ctx.obj["search_indexer"]
     db = db_manager.get_db().db
 
     t0 = time.time()
@@ -328,13 +332,7 @@ def index_incremental(ctx):
     """Perform an incremental reindex."""
     app = ctx.obj["app"]
     db_manager = ctx.obj["db_manager"]
-    if ctx.obj["semantic"]:
-        with app.app_context():
-            # No skip_model_check: mixing old and new vectors in an incremental
-            # pass would silently corrupt the index; force a full reindex.
-            indexer = get_semantic_search_indexer(tree=ctx.obj["tree"])
-    else:
-        indexer = ctx.obj["search_indexer"]
+    indexer = ctx.obj["search_indexer"]
     db = db_manager.get_db().db
 
     try:

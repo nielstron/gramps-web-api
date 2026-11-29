@@ -22,26 +22,27 @@
 import hashlib
 import json
 import os
+import shutil
+import tempfile
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Optional, Tuple, Union
+from typing import IO, Any, BinaryIO, Optional, Tuple, Union
 
 from flask import jsonify, make_response, send_file, send_from_directory, current_app
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.errors import HandleError
 from gramps.gen.lib import Media
 from PIL import Image
-from werkzeug.datastructures import FileStorage
 
 from gramps_webapi.const import MIME_AVIF, MIME_PNG
 
 from ..types import FilenameOrPath
 from .cache import get_cached_native_max_zoom, set_cached_native_max_zoom
+from .faces import detect_faces, head_shot_region
 from .image import (
     LocalFileThumbnailHandler,
     ThumbnailHandler,
     abort_on_image_errors,
-    detect_faces,
     get_map_tile,
     get_native_max_zoom,
     open_image,
@@ -86,10 +87,14 @@ class FileHandler:
     def _get_media_object(self) -> Media:
         """Get the media object from the database."""
         try:
-            return self.db_handle.get_media_from_handle(self.handle)
+            media = self.db_handle.get_media_from_handle(self.handle)
         except HandleError:
             abort_with_message(404, "Media object not found")
             raise  # unreachable - for type checker
+        if media is None:
+            # the private proxy returns None for private objects
+            abort_with_message(404, "Media object not found")
+        return media
 
     def get_file_object(self) -> BinaryIO:
         """Return a binary file object."""
@@ -145,11 +150,12 @@ class FileHandler:
             abort_with_message(413, "File too large for thumbnailing")
 
     def get_face_regions(self, etag: Optional[str] = None):
-        """Return regions containing faces."""
+        """Return head shot regions around detected faces."""
         if self.mime.startswith("image"):
+            self._abort_if_too_large()
             fobj = self.get_file_object()
             try:
-                regions = detect_faces(fobj)
+                regions = [head_shot_region(face) for face in detect_faces(fobj)]
             except ImportError:
                 # numpy or opencv missing
                 abort_with_message(501, "OpenCV is not installed")
@@ -337,7 +343,7 @@ class LocalFileHandler(FileHandler):
 
 
 def upload_file_local(
-    base_dir: FilenameOrPath, rel_path: FilenameOrPath, stream: BinaryIO
+    base_dir: FilenameOrPath, rel_path: FilenameOrPath, stream: IO[bytes]
 ) -> None:
     """Upload a file from a stream to a path inside the base directory.
 
@@ -350,8 +356,8 @@ def upload_file_local(
         raise ValueError(f"File {path} is not within the base directory.")
     # create folders if necessary
     os.makedirs(path.parent, exist_ok=True)
-    fs = FileStorage(stream)
-    fs.save(path)
+    with open(path, "wb") as out:
+        shutil.copyfileobj(stream, out)
 
 
 def get_checksum(fp) -> str:
@@ -369,10 +375,11 @@ def get_checksum(fp) -> str:
     return md5sum
 
 
-def process_file(stream: Union[Any, BinaryIO]) -> Tuple[str, int, BinaryIO]:
+def process_file(stream: Union[Any, BinaryIO]) -> Tuple[str, int, IO[bytes]]:
     """Process a file from a stream that has a read method."""
-    fp = BytesIO()
-    fp.write(stream.read())
+    # copy in chunks, spilling to disk, instead of holding the body in memory twice
+    fp = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024)
+    shutil.copyfileobj(stream, fp)
     fp.seek(0)
     checksum = get_checksum(fp)
     size = fp.tell()

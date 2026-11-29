@@ -30,10 +30,20 @@ from .auth import jwt_required
 from .blueprint import api_blueprint
 from .cache import thumbnail_cache_decorator, tile_cache_decorator
 from .media import get_media_handler
-from .resources.access_tokens import UserAccessTokenResource
+from .resources.access_tokens import (
+    UserAccessTokenItemResource,
+    UserAccessTokenListResource,
+    UserAccessTokenResource,
+)
 from .resources.anniversaries import AnniversariesIcsResource
 from .resources.api_keys import UserApiKeyResource, UserApiKeysResource
 from .resources.base import Resource, object_request_body
+from .resources.backups import (
+    BackupResource,
+    BackupRestoreResource,
+    BackupsResource,
+    BackupUploadRestoreResource,
+)
 from .resources.bookmarks import (
     BookmarkEditResource,
     BookmarkResource,
@@ -95,8 +105,11 @@ from .resources.merge import (
     MergeRepositoryResource,
     MergeSourceResource,
 )
-from .resources.metadata import MetadataResearcherResource, MetadataResource
-from .resources.tree_updates import TreeUpdatesResource
+from .resources.metadata import (
+    MetadataResearcherResource,
+    MetadataResource,
+    MetadataServerResource,
+)
 from .resources.name_formats import NameFormatsResource
 from .resources.name_groups import NameGroupsResource
 from .resources.notes import NoteResource, NotesResource
@@ -116,19 +129,28 @@ from .resources.objects import (
     CreateObjectsResource,
     DeleteObjectsByHandleResource,
     DeleteObjectsResource,
+    EditObjectsByHandleResource,
 )
 from .resources.ocr import MediaOcrResource
 from .resources.oidc import (
     OIDCCallbackResource,
     OIDCConfigResource,
+    OIDCLinkCompleteResource,
+    OIDCLinkResource,
     OIDCLoginResource,
     OIDCLogoutResource,
     OIDCTokenExchangeResource,
 )
 from .resources.people import PeopleResource, PersonResource
-from .resources.places import PlaceResource, PlacesResource
+from .resources.places import (
+    PlaceCoordinatesResource,
+    PlaceResource,
+    PlacesResource,
+)
+from .resources.push_subscriptions import UserPushSubscriptionsResource
 from .resources.relations import (
     RelationPathResource,
+    RelationPathsResource,
     RelationResource,
     RelationsResource,
 )
@@ -153,9 +175,11 @@ from .resources.token import (
     TokenCreateOwnerResource,
     TokenRefreshResource,
     TokenResource,
+    TokenSyncResource,
 )
 from .resources.transactions import TransactionsResource
 from .resources.translations import TranslationResource, TranslationsResource
+from .resources.tree_updates import TreeUpdatesResource
 from .resources.trees import (
     CheckTreeResource,
     RepairThumbnailsResource,
@@ -166,6 +190,7 @@ from .resources.trees import (
     TreesResource,
     UpgradeTreeSchemaResource,
 )
+from .resources.oidc_accounts import UserOIDCAccountResource, UserOIDCAccountsResource
 from .resources.types import (
     CustomTypeResource,
     CustomTypesResource,
@@ -175,6 +200,7 @@ from .resources.types import (
     TypesResource,
 )
 from .resources.user import (
+    RegistrationConfigResource,
     UserChangePasswordResource,
     UserConfirmEmailResource,
     UserCreateOwnerResource,
@@ -186,6 +212,7 @@ from .resources.user import (
     UsersResource,
     UserTriggerResetPasswordResource,
 )
+from .resources.user_merge import UserMergeResource
 from .resources.verify import VerifyResource
 from .resources.views import (
     AnniversariesViewResource,
@@ -207,6 +234,7 @@ def register_endpt(
     name: str,
     tags: Optional[List[str]] = None,
     request_body: Optional[dict] = None,
+    object_name: Optional[str] = None,
 ):
     """Register an endpoint.
 
@@ -219,6 +247,11 @@ def register_endpt(
     `request_body` documents the JSON payload of a POST/PUT endpoint (e.g.
     via `object_request_body()`); omit it for endpoints that take no body
     or a non-JSON one (such as Media's raw file upload).
+
+    `object_name` names the Gramps object type (e.g. "Person") used to
+    build CRUD summary text ("Get a Gramps Person record", ...). Pass it
+    for endpoints that operate on a single typed object; omit it for
+    endpoints (transactions, tokens, queries, ...) that don't.
     """
     operation_name = name.replace("-", "_")
     for verb in ("get", "post", "put", "delete", "patch"):
@@ -226,6 +259,24 @@ def register_endpt(
         if method is None:
             continue
         doc_kwargs: dict = {"operationId": f"{verb}_{operation_name}"}
+        if object_name is not None:
+            collection_name = name.replace("-", " ").replace("_", " ")
+            if verb == "get":
+                summary = (
+                    f"Get a Gramps {object_name} record"
+                    if "<string:handle>" in url
+                    else f"List Gramps {collection_name} with filters"
+                )
+            elif verb == "post":
+                summary = f"Create a Gramps {object_name} record"
+            elif verb == "put":
+                summary = f"Update a Gramps {object_name} record"
+            elif verb == "delete":
+                summary = f"Delete a Gramps {object_name} record"
+            else:
+                summary = None
+            if summary is not None:
+                doc_kwargs["summary"] = summary
         if request_body is not None and verb in ("post", "put"):
             doc_kwargs["requestBody"] = request_body
         # setattr rather than plain assignment: mypy rejects assigning to a
@@ -255,6 +306,12 @@ register_endpt(
     DeleteObjectsByHandleResource,
     "/objects/delete-by-handle/",
     "delete_objects_by_handle",
+    tags=["Transactions"],
+)
+register_endpt(
+    EditObjectsByHandleResource,
+    "/objects/edit-by-handle/",
+    "edit_objects_by_handle",
     tags=["Transactions"],
 )
 # Transactions
@@ -288,6 +345,7 @@ register_endpt(
 # Token
 register_endpt(TokenResource, "/token/", "token", tags=["Token"])
 register_endpt(TokenRefreshResource, "/token/refresh/", "token_refresh", tags=["Token"])
+register_endpt(TokenSyncResource, "/token/sync/", "token_sync", tags=["Token"])
 register_endpt(
     TokenCreateOwnerResource,
     "/token/create_owner/",
@@ -313,6 +371,13 @@ register_endpt(
     tags=["OIDC"],
 )
 register_endpt(OIDCLogoutResource, "/oidc/logout/", "oidclogoutresource", tags=["OIDC"])
+register_endpt(OIDCLinkResource, "/oidc/link/", "oidclinkresource", tags=["OIDC"])
+register_endpt(
+    OIDCLinkCompleteResource,
+    "/oidc/link/complete/",
+    "oidclinkcompleteresource",
+    tags=["OIDC"],
+)
 # People
 register_endpt(
     PersonTimelineResource,
@@ -326,6 +391,7 @@ register_endpt(
     "person",
     tags=["People"],
     request_body=object_request_body("Person"),
+    object_name="Person",
 )
 register_endpt(
     PersonDnaMatchesResource,
@@ -342,6 +408,7 @@ register_endpt(
     "people",
     tags=["People"],
     request_body=object_request_body("Person"),
+    object_name="Person",
 )
 register_endpt(PersonQueryResource, "/people/query/", "people-query", tags=["People"])
 register_endpt(
@@ -363,6 +430,7 @@ register_endpt(
     "family",
     tags=["Families"],
     request_body=object_request_body("Family"),
+    object_name="Family",
 )
 register_endpt(
     FamiliesResource,
@@ -370,6 +438,7 @@ register_endpt(
     "families",
     tags=["Families"],
     request_body=object_request_body("Family"),
+    object_name="Family",
 )
 register_endpt(
     FamilyQueryResource, "/families/query/", "families-query", tags=["Families"]
@@ -393,6 +462,7 @@ register_endpt(
     "event",
     tags=["Events"],
     request_body=object_request_body("Event"),
+    object_name="Event",
 )
 register_endpt(
     EventsResource,
@@ -400,6 +470,7 @@ register_endpt(
     "events",
     tags=["Events"],
     request_body=object_request_body("Event"),
+    object_name="Event",
 )
 register_endpt(EventQueryResource, "/events/query/", "events-query", tags=["Events"])
 register_endpt(
@@ -425,6 +496,7 @@ register_endpt(
     "place",
     tags=["Places"],
     request_body=object_request_body("Place"),
+    object_name="Place",
 )
 register_endpt(
     PlacesResource,
@@ -432,8 +504,15 @@ register_endpt(
     "places",
     tags=["Places"],
     request_body=object_request_body("Place"),
+    object_name="Place",
 )
 register_endpt(PlaceQueryResource, "/places/query/", "places-query", tags=["Places"])
+register_endpt(
+    PlaceCoordinatesResource,
+    "/places/coordinates/",
+    "places-coordinates",
+    tags=["Places"],
+)
 register_endpt(
     MergePlaceResource,
     "/places/<string:phoenix_handle>/merge/<string:titanic_handle>",
@@ -447,6 +526,7 @@ register_endpt(
     "citation",
     tags=["Citations"],
     request_body=object_request_body("Citation"),
+    object_name="Citation",
 )
 register_endpt(
     CitationsResource,
@@ -454,6 +534,7 @@ register_endpt(
     "citations",
     tags=["Citations"],
     request_body=object_request_body("Citation"),
+    object_name="Citation",
 )
 register_endpt(
     CitationQueryResource, "/citations/query/", "citations-query", tags=["Citations"]
@@ -471,6 +552,7 @@ register_endpt(
     "source",
     tags=["Sources"],
     request_body=object_request_body("Source"),
+    object_name="Source",
 )
 register_endpt(
     SourcesResource,
@@ -478,6 +560,7 @@ register_endpt(
     "sources",
     tags=["Sources"],
     request_body=object_request_body("Source"),
+    object_name="Source",
 )
 register_endpt(
     SourceQueryResource, "/sources/query/", "sources-query", tags=["Sources"]
@@ -501,6 +584,7 @@ register_endpt(
     "repository",
     tags=["Repositories"],
     request_body=object_request_body("Repository"),
+    object_name="Repository",
 )
 register_endpt(
     RepositoriesResource,
@@ -508,6 +592,7 @@ register_endpt(
     "repositories",
     tags=["Repositories"],
     request_body=object_request_body("Repository"),
+    object_name="Repository",
 )
 register_endpt(
     RepositoryQueryResource,
@@ -528,10 +613,17 @@ register_endpt(
     "media_object",
     tags=["Media"],
     request_body=object_request_body("Media"),
+    object_name="Media",
 )
 # MediaObjectsResource's POST takes a raw file upload (multipart), not JSON,
 # so it gets no request_body doc here.
-register_endpt(MediaObjectsResource, "/media/", "media_objects", tags=["Media"])
+register_endpt(
+    MediaObjectsResource,
+    "/media/",
+    "media_objects",
+    tags=["Media"],
+    object_name="Media",
+)
 register_endpt(MediaQueryResource, "/media/query/", "media-query", tags=["Media"])
 register_endpt(
     MergeMediaResource,
@@ -546,6 +638,7 @@ register_endpt(
     "note",
     tags=["Notes"],
     request_body=object_request_body("Note"),
+    object_name="Note",
 )
 register_endpt(
     NotesResource,
@@ -553,6 +646,7 @@ register_endpt(
     "notes",
     tags=["Notes"],
     request_body=object_request_body("Note"),
+    object_name="Note",
 )
 register_endpt(NoteQueryResource, "/notes/query/", "notes-query", tags=["Notes"])
 register_endpt(
@@ -568,6 +662,7 @@ register_endpt(
     "tag",
     tags=["Tags"],
     request_body=object_request_body("Tag"),
+    object_name="Tag",
 )
 register_endpt(
     TagsResource,
@@ -575,6 +670,7 @@ register_endpt(
     "tags",
     tags=["Tags"],
     request_body=object_request_body("Tag"),
+    object_name="Tag",
 )
 register_endpt(TagQueryResource, "/tags/query/", "tags-query", tags=["Tags"])
 # Trees
@@ -593,7 +689,10 @@ register_endpt(
     CheckTreeResource, "/trees/<string:tree_id>/repair", "repair_tree", tags=["Trees"]
 )
 register_endpt(
-    RepairThumbnailsResource, "/trees/<string:tree_id>/repair/thumbnails", "repair_thumbnails", tags=["Trees"]
+    RepairThumbnailsResource,
+    "/trees/<string:tree_id>/repair/thumbnails",
+    "repair_thumbnails",
+    tags=["Trees"],
 )
 register_endpt(
     UpgradeTreeSchemaResource,
@@ -694,6 +793,12 @@ register_endpt(
     RelationsResource,
     "/relations/<string:handle1>/<string:handle2>/all",
     "relations",
+    tags=["Relations"],
+)
+register_endpt(
+    RelationPathsResource,
+    "/relations/<string:handle1>/<string:handle2>/paths",
+    "relation-paths",
     tags=["Relations"],
 )
 register_endpt(
@@ -812,6 +917,23 @@ register_endpt(
     ImporterResource, "/importers/<string:extension>", "importer", tags=["Importers"]
 )
 register_endpt(ImportersResource, "/importers/", "importers", tags=["Importers"])
+# Backups
+register_endpt(BackupsResource, "/backups/", "backups", tags=["Backups"])
+register_endpt(
+    BackupUploadRestoreResource,
+    "/backups/restore",
+    "backup-upload-restore",
+    tags=["Backups"],
+)
+register_endpt(
+    BackupResource, "/backups/<string:backup_id>", "backup", tags=["Backups"]
+)
+register_endpt(
+    BackupRestoreResource,
+    "/backups/<string:backup_id>/restore",
+    "backup-restore",
+    tags=["Backups"],
+)
 # Holidays
 register_endpt(
     HolidayResource,
@@ -827,6 +949,12 @@ register_endpt(
     MetadataResearcherResource,
     "/metadata/researcher/",
     "metadata_researcher",
+    tags=["Metadata"],
+)
+register_endpt(
+    MetadataServerResource,
+    "/metadata/server/",
+    "metadata_server",
     tags=["Metadata"],
 )
 # Anniversaries
@@ -871,6 +999,12 @@ register_endpt(
     tags=["Users"],
 )
 register_endpt(
+    UserPushSubscriptionsResource,
+    "/users/-/push-subscriptions/",
+    "user-push-subscriptions",
+    tags=["Users"],
+)
+register_endpt(
     UserAccessTokenResource,
     "/users/-/access-tokens/<string:scope>/",
     "user_access_token",
@@ -886,9 +1020,33 @@ register_endpt(
     tags=["Users"],
 )
 register_endpt(
+    UserAccessTokenListResource,
+    "/users/-/access-tokens/<string:scope>/tokens/",
+    "user_access_token_list",
+    tags=["Users"],
+)
+register_endpt(
+    UserAccessTokenItemResource,
+    "/users/-/access-tokens/<string:scope>/tokens/<int:token_id>/",
+    "user_access_token_item",
+    tags=["Users"],
+)
+register_endpt(
+    UserMergeResource,
+    "/users/<string:user_name>/merge/",
+    "user_merge",
+    tags=["Users"],
+)
+register_endpt(
     UserRegisterResource,
     "/users/<string:user_name>/register/",
     "register",
+    tags=["Users"],
+)
+register_endpt(
+    RegistrationConfigResource,
+    "/register/config/",
+    "register_config",
     tags=["Users"],
 )
 register_endpt(
@@ -916,6 +1074,18 @@ register_endpt(
     UserTriggerResetPasswordResource,
     "/users/<string:user_name>/password/reset/trigger/",
     "trigger_reset_password",
+    tags=["Users"],
+)
+register_endpt(
+    UserOIDCAccountsResource,
+    "/users/-/oidc-accounts/",
+    "user_oidc_accounts",
+    tags=["Users"],
+)
+register_endpt(
+    UserOIDCAccountResource,
+    "/users/-/oidc-accounts/<int:account_id>/",
+    "user_oidc_account",
     tags=["Users"],
 )
 # Search
@@ -1039,6 +1209,16 @@ def get_thumbnail(args, handle, size):
     return handler.send_thumbnail(size=size, square=args["square"])
 
 
+def _abort_if_invalid_crop(x1: int, y1: int, x2: int, y2: int) -> None:
+    """Abort unless the crop region (in percent) lies within the image.
+
+    Pillow pads crops outside the image, so unchecked coordinates could
+    allocate an arbitrarily large image.
+    """
+    if not (0 <= x1 < x2 <= 100 and 0 <= y1 < y2 <= 100):
+        abort_with_message(400, "Crop region must lie within 0 and 100 percent")
+
+
 @api_blueprint.route(
     "/media/<string:handle>/cropped/<int:x1>/<int:y1>/<int:x2>/<int:y2>"
 )
@@ -1056,6 +1236,7 @@ def get_thumbnail(args, handle, size):
 @thumbnail_cache_decorator
 def get_cropped(args, handle: str, x1: int, y1: int, x2: int, y2: int):
     """Get the thumbnail of a cropped file."""
+    _abort_if_invalid_crop(x1, y1, x2, y2)
     tree = get_tree_from_jwt()
     db_handle = get_db_handle()
     handler = get_media_handler(db_handle, tree=tree).get_file_handler(
@@ -1083,6 +1264,7 @@ def get_thumbnail_cropped(
     args, handle: str, x1: int, y1: int, x2: int, y2: int, size: int
 ):
     """Get the thumbnail of a cropped file."""
+    _abort_if_invalid_crop(x1, y1, x2, y2)
     tree = get_tree_from_jwt()
     db_handle = get_db_handle()
     handler = get_media_handler(db_handle, tree=tree).get_file_handler(

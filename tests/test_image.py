@@ -19,20 +19,113 @@
 
 """Tests for PILLOW_MAX_IMAGE_PIXELS configuration and image handling"""
 
-import io
 import base64
+import io
 from pathlib import Path
 import os
+import shutil
+import struct
+import subprocess
+import warnings
 import pytest
 from gramps_webapi.app import create_app
-from gramps_webapi.api.image import ThumbnailHandler
+from gramps_webapi.api.image import ThumbnailHandler, save_image_buffer
 from gramps_webapi.const import MIME_PDF
-from PIL import Image
-from PIL import ImageCms
-from gramps_webapi.api.image import save_image_buffer
+from PIL import Image, ImageCms, TiffImagePlugin, TiffTags
 from werkzeug.exceptions import HTTPException
 
 from .test_endpoints.test_upload import get_image
+
+# A real-world D65 grayscale ICC profile (GIMP's "GIMP built-in D65
+# Grayscale with sRGB TRC"), used to reproduce https://github.com/gramps-project/gramps-web-api/issues/983
+GRAYSCALE_ICC_PROFILE = base64.b64decode(
+    "AAACIGxjbXMEMAAAbW50ckdSQVlYWVogB+gABAACAAsABQAkYWNzcEFQUEwAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAPbWAAEAAAAA0y1sY21zAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAGZGVzYwAAAMwAAABuY3BydAAAATwAAAA2d3RwdAAAAXQAAAAUa1RS"
+    "QwAAAYgAAAAgZG1uZAAAAagAAAAkZG1kZAAAAcwAAABSbWx1YwAAAAAAAAABAAAADGVuVVMAAABS"
+    "AAAAHABHAEkATQBQACAAYgB1AGkAbAB0AC0AaQBuACAARAA2ADUAIABHAHIAYQB5AHMAYwBhAGwA"
+    "ZQAgAHcAaQB0AGgAIABzAFIARwBCACAAVABSAEMAAG1sdWMAAAAAAAAAAQAAAAxlblVTAAAAGgAA"
+    "ABwAUAB1AGIAbABpAGMAIABEAG8AbQBhAGkAbgAAWFlaIAAAAAAAAPNRAAEAAAABFsxwYXJhAAAA"
+    "AAADAAAAAmZmAADypwAADVkAABPQAAAKW21sdWMAAAAAAAAAAQAAAAxlblVTAAAACAAAABwARwBJ"
+    "AE0AUG1sdWMAAAAAAAAAAQAAAAxlblVTAAAANgAAABwARAA2ADUAIABHAHIAYQB5AHMAYwBhAGwA"
+    "ZQAgAHcAaQB0AGgAIABzAFIARwBCACAAVABSAEMAAA=="
+)
+
+
+def test_avif_grayscale_icc_profile_is_color_managed():
+    """save_image_buffer must not embed a stale grayscale ICC profile in RGB output.
+
+    Regression test for https://github.com/gramps-project/gramps-web-api/issues/983:
+    a plain convert("RGB") keeps the source grayscale ICC profile in
+    image.info, which then gets embedded as-is in the AVIF output, producing
+    a file some decoders (e.g. Chrome) refuse to open.
+    """
+    image = Image.new("L", (10, 10), color=128)
+    image.info["icc_profile"] = GRAYSCALE_ICC_PROFILE
+
+    buffer = save_image_buffer(image, fmt="AVIF")
+    result = Image.open(buffer)
+    result.load()
+
+    assert result.mode == "RGB"
+    icc = result.info.get("icc_profile")
+    assert icc is not None
+    color_space = ImageCms.ImageCmsProfile(io.BytesIO(icc)).profile.xcolor_space
+    assert color_space.strip() == "RGB"
+
+
+def make_malformed_icc_profile() -> bytes:
+    """Corrupt the grayscale TRC tag's function type in an otherwise valid profile.
+
+    The result still opens fine via `ImageCms.ImageCmsProfile()` (header and
+    tag table are intact), but fails with `ImageCms.PyCMSError` ("cannot
+    build transform") when actually used in `ImageCms.profileToProfile()`,
+    since littlecms can't build a curve for the unknown function type. This
+    reproduces the shape of malformed-but-openable ICC data that can arrive
+    in an uploaded image.
+    """
+    data = bytearray(GRAYSCALE_ICC_PROFILE)
+    # The 'kTRC' tag is a parametric curve ('para') at offset 392; its
+    # function type (a uint16 right after the 4-byte signature and 4-byte
+    # reserved field) is normally 3. Setting it to an unsupported value
+    # keeps the tag structurally valid but unusable for a color transform.
+    struct.pack_into(">H", data, 392 + 8, 99)
+    return bytes(data)
+
+
+def test_malformed_icc_profile_falls_back_without_raising():
+    """save_image_buffer must not crash on a malformed-but-openable ICC profile.
+
+    Regression test for a bug found in review of the fix for
+    https://github.com/gramps-project/gramps-web-api/issues/983: an uploaded
+    grayscale image can carry ICC profile bytes that open successfully via
+    `ImageCms.ImageCmsProfile()` but still raise `ImageCms.PyCMSError` when
+    used to build a color transform in `ImageCms.profileToProfile()`. That
+    error must be caught and treated like "no usable profile" (plain RGB
+    conversion), not left to propagate as an uncaught 500.
+    """
+    malformed_profile = make_malformed_icc_profile()
+
+    # Confirm this fixture actually reproduces the failure mode we're
+    # guarding against: openable, but not usable for a transform.
+    ImageCms.ImageCmsProfile(io.BytesIO(malformed_profile))
+    with pytest.raises(ImageCms.PyCMSError):
+        ImageCms.profileToProfile(
+            Image.new("L", (10, 10), color=128),
+            ImageCms.ImageCmsProfile(io.BytesIO(malformed_profile)),
+            ImageCms.createProfile("sRGB"),
+            outputMode="RGB",
+        )
+
+    image = Image.new("L", (10, 10), color=128)
+    image.info["icc_profile"] = malformed_profile
+
+    buffer = save_image_buffer(image, fmt="AVIF")
+    result = Image.open(buffer)
+    result.load()
+
+    assert result.mode == "RGB"
+    assert result.info.get("icc_profile") is None
 
 
 def test_grayscale_icc_matches_avif_pixel_space():
@@ -117,6 +210,63 @@ def test_large_pdf_can_render_first_page():
         handler._abort_if_too_large()
 
 
+def test_pdf_render_keeps_the_page_shape():
+    """A portrait page must not be stretched to a square, see gramps-web#1450."""
+    buf = make_two_page_pdf(size=(595, 842))
+    handler = ThumbnailHandler(buf, MIME_PDF)
+    img = handler.get_image()
+    assert img.height == 2000
+    assert abs(img.width / img.height - 595 / 842) < 0.01
+
+
+def test_square_pdf_thumbnail_is_cropped_like_an_image():
+    """Square thumbnails of a portrait page are cropped, not squeezed."""
+    page = Image.new("RGB", (595, 842), color=(255, 255, 255))
+    # a black band across the top and bottom fifth of the page
+    page.paste((0, 0, 0), (0, 0, 595, 168))
+    page.paste((0, 0, 0), (0, 674, 595, 842))
+    buf = io.BytesIO()
+    page.save(buf, format="PDF")
+    buf.seek(0)
+    thumb = Image.open(ThumbnailHandler(buf, MIME_PDF).get_thumbnail(200, square=True))
+    assert thumb.size == (200, 200)
+    # cropped, about 15 px of each band remain; squeezed, it would be 40 px
+    assert thumb.convert("L").getpixel((100, 25)) > 200
+    assert thumb.convert("L").getpixel((100, 5)) < 50
+
+
+def test_pdf_thumbnail_cache_key_is_versioned():
+    """Cached PDF thumbnails from an older renderer must not be served."""
+    from gramps_webapi.api.cache import thumbnail_key_suffix
+    from gramps_webapi.api.image import PDF_RENDER_VERSION
+
+    assert thumbnail_key_suffix(MIME_PDF) == f":avif:pdf-v{PDF_RENDER_VERSION}"
+    # other thumbnails keep their keys, so they aren't all regenerated
+    assert thumbnail_key_suffix("image/jpeg") == ":avif"
+
+
+def test_thumbnail_cache_key_is_shared_and_versioned(monkeypatch):
+    """Requests and pre-generation share keys; PDF keys carry the render version."""
+    from types import SimpleNamespace
+
+    from gramps_webapi.api import cache
+    from gramps_webapi.api.image import PDF_RENDER_VERSION
+
+    monkeypatch.setattr(
+        cache, "get_db_manager", lambda tree: SimpleNamespace(dirname="dir")
+    )
+    key = cache.thumbnail_cache_key(
+        "tree", "sum", "/path", {"square": "1", "jwt": "x", "thumbnail_version": "2"}
+    )
+    assert key == cache.thumbnail_cache_key("tree", "sum", "/path", {"square": "true"})
+    assert key != cache.thumbnail_cache_key("tree", "sum", "/path", {})
+    assert key.endswith(":thumbnail-v4")
+    pdf_key = cache.thumbnail_cache_key(
+        "tree", "sum", "/path", {"square": "true"}, mime=MIME_PDF
+    )
+    assert pdf_key == f"{key}:pdf-v{PDF_RENDER_VERSION}"
+
+
 def test_unsupported_mime_type_aborts_415():
     """A MIME type with no thumbnailer must abort, not raise ValueError."""
     with pytest.raises(HTTPException) as exc_info:
@@ -149,6 +299,69 @@ def test_truncated_image_aborts_422():
     with pytest.raises(HTTPException) as exc_info:
         handler.get_image()
     assert exc_info.value.code == 422
+
+
+def make_tiff_with_xmp(xmp, tag_type: int, orientation=None) -> io.BytesIO:
+    """Return a 40×20 TIFF whose XMP tag is stored with the given TIFF type."""
+    ifd = TiffImagePlugin.ImageFileDirectory_v2()
+    ifd[700] = xmp
+    ifd.tagtype[700] = tag_type
+    if orientation is not None:
+        ifd[274] = orientation
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 20), color=(255, 0, 0)).save(buf, format="TIFF", tiffinfo=ifd)
+    buf.seek(0)
+    return buf
+
+
+@pytest.mark.parametrize(
+    "xmp,tag_type",
+    [("<x:xmpmeta/>", TiffTags.ASCII), ((1, 2, 3), TiffTags.SHORT)],
+)
+@pytest.mark.parametrize("orientation", [None, 6])
+def test_tiff_with_non_bytes_xmp_thumbnails(xmp, tag_type, orientation):
+    """Pillow assumes TIFF XMP is bytes and raised a TypeError otherwise."""
+    with warnings.catch_warnings():
+        # Pillow warns about the multi-value XMP tag when writing it
+        warnings.simplefilter("ignore", UserWarning)
+        buf = make_tiff_with_xmp(xmp, tag_type, orientation)
+    expected_size = (20, 40) if orientation == 6 else (40, 20)
+    handler = ThumbnailHandler(buf, "image/tiff")
+    thumb = Image.open(handler.get_thumbnail(100, fmt="PNG"))
+    assert thumb.size == expected_size
+    cropped = Image.open(handler.get_thumbnail_cropped(100, 0, 0, 50, 50, fmt="PNG"))
+    assert cropped.size == (expected_size[0] // 2, expected_size[1] // 2)
+
+
+def test_tiff_with_text_xmp_keeps_its_orientation():
+    """An orientation stored only in text XMP must still be applied."""
+    xmp = (
+        '<x:xmpmeta xmlns:tiff="http://ns.adobe.com/tiff/1.0/">'
+        "<tiff:Orientation>6</tiff:Orientation></x:xmpmeta>"
+    )
+    handler = ThumbnailHandler(make_tiff_with_xmp(xmp, TiffTags.ASCII), "image/tiff")
+    thumb = Image.open(handler.get_thumbnail(100, fmt="PNG"))
+    assert thumb.size == (20, 40)
+    cropped = Image.open(handler.get_thumbnail_cropped(100, 0, 0, 50, 50, fmt="PNG"))
+    assert cropped.size == (10, 20)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
+def test_video_thumbnail_is_first_frame(tmp_path):
+    """A video is thumbnailed by its first frame where ffmpeg is installed,
+    e.g. in the Docker base image."""
+    path = tmp_path / "video.mp4"
+    subprocess.run(
+        ["ffmpeg", "-f", "lavfi", "-i", "color=c=red:s=64x48:d=1"]
+        + ["-pix_fmt", "yuv420p", str(path)],
+        check=True,
+        capture_output=True,
+    )
+    with open(path, "rb") as f:
+        image = ThumbnailHandler(f, "video/mp4").get_image()
+    assert image.size == (64, 48)
+    red, green, blue = image.convert("RGB").getpixel((32, 24))
+    assert red > 200 and green < 50 and blue < 50
 
 
 def test_abort_if_too_large_returns_413():

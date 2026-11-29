@@ -21,13 +21,15 @@
 
 import unittest
 from io import BytesIO
+from unittest.mock import patch
 
 from PIL import Image
 
+from gramps_webapi.api.cache import thumbnail_cache
 from gramps_webapi.const import MIME_AVIF
 
 from . import BASE_URL, get_test_client
-from .checks import check_requires_token, check_success
+from .checks import check_invalid_syntax, check_requires_token, check_success
 from .util import fetch_header
 
 TEST_URL = BASE_URL + "/media/"
@@ -117,7 +119,9 @@ class TestThumbnail(unittest.TestCase):
         """
         header = fetch_header(self.client)
         with self.assertNoLogs("flask_caching", level="ERROR"):
-            rv = self.client.get(f"{TEST_URL}does_not_exist/thumbnail/20", headers=header)
+            rv = self.client.get(
+                f"{TEST_URL}does_not_exist/thumbnail/20", headers=header
+            )
         assert rv.status_code == 404
 
     def test_get_thumbnail_large_requires_token(self):
@@ -183,6 +187,15 @@ class TestCropped(unittest.TestCase):
             # allow 1 px difference due to rounding
             self.assertAlmostEqual(img.width, 0.1 * full_img.width, delta=1)
             self.assertAlmostEqual(img.height, 0.2 * full_img.height, delta=1)
+
+    def test_get_cropped_invalid_region(self):
+        """Test that crop regions outside the image are rejected."""
+        handle = check_success(self, TEST_URL)[0]["handle"]
+        for region in ["0/0/1000/100", "0/0/100/1000", "20/0/10/100", "0/50/100/50"]:
+            for suffix in ["", "/thumbnail/100"]:
+                check_invalid_syntax(
+                    self, f"{TEST_URL}{handle}/cropped/{region}{suffix}"
+                )
 
     def test_get_cropped_with_checksum(self):
         """Test that the checksum query param is accepted and does not alter the response."""
@@ -320,7 +333,9 @@ class TestMapTile(unittest.TestCase):
         self.assertEqual(rv.status_code, 401)
         # With auth the endpoint must be reachable (404 expected — no map:bounds on this object)
         header = fetch_header(self.client)
-        rv = self.client.get(TEST_URL + "b39fe1cfc1305ac4a21/tile/5/16/11", headers=header)
+        rv = self.client.get(
+            TEST_URL + "b39fe1cfc1305ac4a21/tile/5/16/11", headers=header
+        )
         self.assertNotEqual(rv.status_code, 500)
 
     def test_get_map_tile_unknown_handle(self):
@@ -422,9 +437,22 @@ class TestFaceDetection(unittest.TestCase):
         faces = rv.json
         assert len(faces) == 1
         x1, y1, x2, y2 = faces[0]
-        assert 20 < x1 < 70
-        assert 50 < x2 < 80
-        assert 0 < y1 < 20
-        assert 20 < y2 < 60
-        assert x2 > x1
-        assert y2 > y1
+        # head shot around the face at roughly (42, 15, 67, 57)
+        assert 20 < x1 < 42
+        assert 67 < x2 < 90
+        assert 0 <= y1 < 15
+        assert 57 < y2 < 90
+
+    def test_error_not_cached(self):
+        """An error response is not served from the cache once its cause is
+        gone, e.g. OpenCV that was installed after the error."""
+        with self.client.application.app_context():
+            thumbnail_cache.clear()
+        path = f"{TEST_URL}F8JYGQFL2PKLSYH79X/face_detection"
+        headers = fetch_header(self.client)
+        with patch("gramps_webapi.api.file.detect_faces", side_effect=ImportError):
+            rv = self.client.get(path, headers=headers)
+        self.assertEqual(rv.status_code, 501)
+        rv = self.client.get(path, headers=headers)
+        self.assertEqual(rv.status_code, 200)
+        self.assertEqual(len(rv.json), 1)

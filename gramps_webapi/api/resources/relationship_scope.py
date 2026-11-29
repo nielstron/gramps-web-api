@@ -54,6 +54,7 @@ class RelationshipScopePredicate:
         spec: ObjectTypeSpec,
         dialect: Optional[Dialect] = None,
         treeid: Optional[int] = None,
+        collation: Optional[str] = None,  # no text comparison: nothing to collate
     ) -> tuple[str, list]:
         relation = relationship_scope_relation(spec.table)
         return (

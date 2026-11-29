@@ -30,7 +30,7 @@ from flask_jwt_extended import get_jwt_identity
 from ...auth.const import PERM_IMPORT_FILE
 from ..auth import require_permissions
 from ..tasks import AsyncResult, import_media_archive, make_task_response, run_task
-from ..util import abort_with_message, get_tree_from_jwt
+from ..util import abort_with_message, get_tree_from_jwt, remove_file_on_error
 from . import ProtectedResource
 from gramps_webapi.types import ResponseReturnValue
 
@@ -54,7 +54,11 @@ def get_max_upload_bytes(free_bytes: int) -> int:
 
 
 def write_upload_to_file(file_path: str, max_bytes: int) -> None:
-    """Stream the request body to a file, aborting if it exceeds `max_bytes`."""
+    """Stream the request body to a file, aborting if it exceeds `max_bytes`.
+
+    Also aborts if the body size does not match the declared Content-Length
+    (e.g. a truncated upload). The caller is responsible for removing the file.
+    """
     request_stream = request.stream
     size = 0
     with open(file_path, "w+b") as ftmp:
@@ -67,6 +71,11 @@ def write_upload_to_file(file_path: str, max_bytes: int) -> None:
             if size > max_bytes:
                 abort_with_message(413, "Uploaded archive is too large")
             ftmp.write(chunk)
+    expected = request.content_length
+    if expected is not None and size and size != expected:
+        abort_with_message(
+            400, f"Upload incomplete: received {size} of {expected} bytes"
+        )
 
 
 class MediaUploadZipResource(ProtectedResource):
@@ -110,13 +119,14 @@ class MediaUploadZipResource(ProtectedResource):
 
         tree = get_tree_from_jwt()
         user_id = get_jwt_identity()
-        task = run_task(
-            import_media_archive,
-            tree=tree,
-            user_id=user_id,
-            file_name=file_path,
-            delete=True,
-        )
+        with remove_file_on_error(file_path):
+            task = run_task(
+                import_media_archive,
+                tree=tree,
+                user_id=user_id,
+                file_name=file_path,
+                delete=True,
+            )
         if isinstance(task, AsyncResult):
             return make_task_response(task)
         return jsonify(task), 201

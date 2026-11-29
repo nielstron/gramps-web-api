@@ -10,18 +10,18 @@ from typing import Any
 
 from flask import Response
 from gramps.gen.lib.json_utils import data_to_object
-from gramps.gen.proxy.proxybase import ProxyDbBase
 from marshmallow import Schema, validate
 from webargs import fields
 
 from ...auth.const import PERM_VIEW_PRIVATE
+from ..access import RestrictedDb
 from ..auth import has_permissions
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
 from ..util import abort_with_message, get_db_handle, get_locale_for_language
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
-from .object_query import _resolve_dialect, _resolve_treeid
+from .object_query import _resolve_dialect, _resolve_treeid, sql_base_db
 from .relationship_scope import (
     RelationshipScope,
     compile_connection_path_query,
@@ -54,6 +54,30 @@ VIEW_OBJECT_TYPES = (
 )
 OBJECT_TYPES_WITH_PRIVACY = frozenset(VIEW_OBJECT_TYPES) - {"tag"}
 OBJECT_TYPES_WITH_GRAMPS_ID = frozenset(VIEW_OBJECT_TYPES) - {"tag"}
+CLASS_NAMES = {
+    "person": "Person",
+    "family": "Family",
+    "event": "Event",
+    "place": "Place",
+    "citation": "Citation",
+    "source": "Source",
+    "repository": "Repository",
+    "media": "Media",
+    "note": "Note",
+    "tag": "Tag",
+}
+
+
+def _is_visible(db: Any, object_type: str, handle: str) -> bool:
+    """Apply the access policy beyond the `private` column to raw SQL rows.
+
+    For users without ViewPrivate, `db` is a `RestrictedDb`, which also hides
+    citations of hidden sources and notes linking to hidden objects. The SQL
+    views filter on `private = 0` only, so their rows are checked here.
+    """
+    return not isinstance(db, RestrictedDb) or db.is_visible(
+        CLASS_NAMES[object_type], handle
+    )
 
 
 class RelationshipGraphArgs(Schema):
@@ -140,7 +164,8 @@ class ConnectionGraphResponse(Schema):
 
 
 def _base_db(db: Any) -> Any:
-    return db.basedb if isinstance(db, ProxyDbBase) else db
+    """The database for raw SQL that applies the caller's privacy itself."""
+    return sql_base_db(db)
 
 
 def _scope_sql(db: Any, scope: RelationshipScope) -> tuple[Any, str, list[Any]]:
@@ -381,6 +406,7 @@ ORDER BY change DESC, object_type, handle
     rows = [
         (object_type, handle, change, _json_fragment(raw, {}))
         for object_type, handle, change, raw in basedb.dbapi.fetchall()
+        if _is_visible(db, object_type, handle)
     ]
     family_people = {
         handle
@@ -849,6 +875,8 @@ def get_object_summaries_view(
             params,
         )
         for handle, gramps_id, raw in basedb.dbapi.fetchall():
+            if not _is_visible(db, object_type, handle):
+                continue
             item = _json_fragment(raw, {})
             items[(object_type, handle)] = item
             items[(object_type, gramps_id)] = item

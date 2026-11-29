@@ -21,10 +21,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+import time
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Callable, List, Optional, Set
+from typing import IO, TYPE_CHECKING, Callable, List, Optional, Set
 
 from flask import current_app
 from flask_jwt_extended import get_jwt_identity
@@ -50,6 +53,89 @@ if TYPE_CHECKING:
 
 PREFIX_S3 = "s3://"
 
+# Media archives are never deleted when downloaded. They can be downloaded until
+# they are older than EXPORT_RETENTION_SECONDS, and are deleted by the next
+# export once they are older than that plus a grace period, so a download
+# started just before expiry is not cut off.
+ARCHIVE_DIR = "media_archives"
+ARCHIVE_GRACE_SECONDS = 3600
+ARCHIVE_URL_LIFETIME = 3600  # must not exceed ARCHIVE_GRACE_SECONDS
+# an existing archive is only reused if it can be downloaded for at least this long
+ARCHIVE_REUSE_MIN_REMAINING_SECONDS = 3600
+
+
+def get_archive_download_name(timestamp: float) -> str:
+    """Return the download file name for a media archive created at timestamp."""
+    date_str = time.strftime("%Y%m%d%H%M%S", time.localtime(timestamp))
+    return f"gramps-web-media-export-{date_str}.zip"
+
+
+def is_archive_expired(created: float, retention: float) -> bool:
+    """Return whether a media archive can no longer be downloaded."""
+    return time.time() - created > retention
+
+
+def is_archive_reusable(created: float, retention: float) -> bool:
+    """Return whether a media archive can be handed out again."""
+    return time.time() - created < retention - ARCHIVE_REUSE_MIN_REMAINING_SECONDS
+
+
+def get_archive_name(db_handle: DbReadBase, include_private: bool) -> str:
+    """Return the file name of the media archive for the current media.
+
+    Archives are named after what they contain, so that requesting an archive
+    again while the media haven't changed returns the existing one. Archives
+    with and without private media never share a name.
+    """
+    sha256 = hashlib.sha256(b"private" if include_private else b"public")
+    media = sorted(
+        (obj.handle, obj.path, obj.checksum)
+        for obj in db_handle.iter_media()
+        if include_private or not obj.private
+    )
+    for handle, path, checksum in media:
+        sha256.update(f"\0{handle}\0{path}\0{checksum}".encode("utf-8"))
+    return f"{sha256.hexdigest()}.zip"
+
+
+def get_local_archive_dir(tree: str | None = None) -> str:
+    """Return the directory holding local media archives, of one tree or of all."""
+    archive_dir = os.path.join(current_app.config["EXPORT_DIR"], ARCHIVE_DIR)
+    if tree is None:
+        return os.path.abspath(archive_dir)
+    return os.path.abspath(os.path.join(archive_dir, tree))
+
+
+def get_contained_path(base_dir: FilenameOrPath, path: FilenameOrPath) -> Path | None:
+    """Return the resolved path of a media file, or None if outside the base dir."""
+    try:
+        base_path = Path(base_dir).resolve()
+        file_path = Path(base_path, path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None  # e.g. symlink loop or NUL byte
+    if base_path not in file_path.parents:
+        return None
+    return file_path
+
+
+def is_parent_path(path: str) -> bool:
+    """Return whether a normalized relative path points to a parent directory."""
+    return path == os.pardir or path.startswith(os.pardir + os.sep)
+
+
+def delete_expired_local_archives(retention: float) -> None:
+    """Delete local media archives of all trees that are past the grace period."""
+    cutoff = time.time() - retention - ARCHIVE_GRACE_SECONDS
+    archive_dir = Path(get_local_archive_dir())
+    if not archive_dir.is_dir():
+        return
+    for path in archive_dir.glob("*/*.zip"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except FileNotFoundError:
+            pass  # removed by a concurrent export
+
 
 class MediaHandlerBase:
     """Generic handler for media files."""
@@ -74,7 +160,7 @@ class MediaHandlerBase:
 
     def upload_file(
         self,
-        stream: BinaryIO,
+        stream: IO[bytes],
         checksum: str,
         mime: str,
         path: Optional[FilenameOrPath] = None,
@@ -102,6 +188,12 @@ class MediaHandlerBase:
         """Create a ZIP archive on disk containing all media files."""
         raise NotImplementedError
 
+    def get_file_archive_info(
+        self, tree: str, file_name: str
+    ) -> tuple[float, int] | None:
+        """Return the creation time and size of a media archive, if it exists."""
+        raise NotImplementedError
+
 
 class MediaHandlerLocal(MediaHandlerBase):
     """Handler for local media files."""
@@ -112,7 +204,7 @@ class MediaHandlerLocal(MediaHandlerBase):
 
     def upload_file(
         self,
-        stream: BinaryIO,
+        stream: IO[bytes],
         checksum: str,
         mime: str,
         path: Optional[FilenameOrPath] = None,
@@ -152,15 +244,11 @@ class MediaHandlerLocal(MediaHandlerBase):
         size = 0
         paths_seen = set()
         for obj in db_handle.iter_media():
-            path = obj.path
-            if os.path.isabs(path):
-                if Path(self.base_dir).resolve() not in Path(path).resolve().parents:
-                    continue  # file outside base dir - ignore
-            else:
-                path = os.path.join(self.base_dir, path)
-            if Path(path).is_file() and path not in paths_seen:
-                file_size = os.path.getsize(path)
-                size += file_size
+            path = get_contained_path(self.base_dir, obj.path)
+            if path is None:
+                continue  # file outside base dir - ignore
+            if path.is_file() and path not in paths_seen:
+                size += path.stat().st_size
                 paths_seen.add(path)
         return size
 
@@ -172,7 +260,7 @@ class MediaHandlerLocal(MediaHandlerBase):
         progress_cb: Optional[Callable] = None,
     ) -> None:
         """Create a ZIP archive on disk containing all media files."""
-        paths_seen = set()
+        names_seen = set()
         if progress_cb:
             total = db_handle.get_number_of_media()
         with zipfile.ZipFile(zip_filename, "w") as zip_file:
@@ -182,19 +270,30 @@ class MediaHandlerLocal(MediaHandlerBase):
 
                 if not include_private and obj.private:
                     continue
-                path = obj.path
-                if os.path.isabs(path):
-                    if (
-                        Path(self.base_dir).resolve()
-                        not in Path(path).resolve().parents
-                    ):
-                        continue  # file outside base dir - ignore
-                else:
-                    path = os.path.join(self.base_dir, path)
-                rel_path = os.path.relpath(path, self.base_dir)
-                if Path(path).is_file() and path not in paths_seen:
+                path = get_contained_path(self.base_dir, obj.path)
+                if path is None:
+                    continue  # file outside base dir - ignore
+                # name the file as the media object does, e.g. not after
+                # a symlink's target, unless that name would escape the archive
+                rel_path = os.path.relpath(
+                    os.path.join(self.base_dir, obj.path), self.base_dir
+                )
+                if is_parent_path(rel_path):
+                    rel_path = str(path.relative_to(Path(self.base_dir).resolve()))
+                if path.is_file() and rel_path not in names_seen:
                     zip_file.write(path, arcname=rel_path)
-                    paths_seen.add(path)
+                    names_seen.add(rel_path)
+
+    def get_file_archive_info(
+        self, tree: str, file_name: str
+    ) -> tuple[float, int] | None:
+        """Return the creation time and size of a media archive, if it exists."""
+        path = os.path.join(get_local_archive_dir(tree), file_name)
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return stat.st_mtime, stat.st_size
 
 
 class MediaHandlerS3(MediaHandlerBase):
@@ -249,7 +348,7 @@ class MediaHandlerS3(MediaHandlerBase):
 
     def upload_file(
         self,
-        stream: BinaryIO,
+        stream: IO[bytes],
         checksum: str,
         mime: str,
         path: Optional[FilenameOrPath] = None,
@@ -302,8 +401,18 @@ class MediaHandlerS3(MediaHandlerBase):
         include_private: bool,
         progress_cb: Optional[Callable] = None,
     ) -> None:
-        """Create a ZIP archive on disk containing all media files."""
+        """Create a ZIP archive on disk containing all media files.
+
+        Files are streamed into the archive in chunks with a single client,
+        so memory use does not grow with the size of the largest file.
+        """
+        from botocore.exceptions import ClientError
+
+        from .s3 import get_client, get_object_name
+
         remote_keys = self.get_remote_keys()
+        client = get_client(self.endpoint_url)
+        names_seen = set()
         if progress_cb:
             total = db_handle.get_number_of_media()
         with zipfile.ZipFile(zip_filename, "w") as zip_file:
@@ -314,12 +423,118 @@ class MediaHandlerS3(MediaHandlerBase):
                     continue
                 if obj.checksum not in remote_keys:
                     continue
-                media_path = obj.path
-                if os.path.isabs(media_path):
-                    continue  # ignore absolute paths
-                file_handler = self.get_file_handler(obj.handle, db_handle=db_handle)
-                fobj = file_handler.get_file_object()
-                zip_file.writestr(media_path, fobj.read())
+                media_path = os.path.normpath(obj.path)
+                if os.path.isabs(media_path) or is_parent_path(media_path):
+                    continue  # ignore paths that would escape the archive
+                if media_path in names_seen:
+                    continue
+                try:
+                    response = client.get_object(
+                        Bucket=self.bucket_name,
+                        Key=get_object_name(obj.checksum, self.prefix),
+                    )
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] == "NoSuchKey":
+                        continue  # deleted since listing the bucket
+                    raise
+                # the current time, as writestr sets it (the default is 1980)
+                zinfo = zipfile.ZipInfo(
+                    media_path, date_time=time.localtime(time.time())[:6]
+                )
+                # zipfile decides on zip64 before writing, from the size
+                zinfo.file_size = response["ContentLength"]
+                body = response["Body"]
+                try:
+                    with zip_file.open(zinfo, "w") as dest:
+                        shutil.copyfileobj(body, dest)
+                finally:
+                    body.close()
+                names_seen.add(media_path)
+
+    def _get_archive_key(self, tree: str, file_name: str) -> str:
+        """Get the object name of a media archive."""
+        from .s3 import get_object_name
+
+        return get_object_name(f"{ARCHIVE_DIR}/{tree}/{file_name}", self.prefix)
+
+    def upload_file_archive(
+        self,
+        zip_filename: FilenameOrPath,
+        tree: str,
+        retention: float,
+        file_name: str | None = None,
+    ) -> None:
+        """Upload a media archive and delete expired archives.
+
+        The archive is stored as `file_name`, by default its local name.
+        """
+        from .s3 import get_client
+
+        client = get_client(self.endpoint_url)
+        key = self._get_archive_key(tree, file_name or Path(zip_filename).name)
+        client.upload_file(
+            str(zip_filename),
+            self.bucket_name,
+            key,
+            ExtraArgs={"ContentType": "application/zip"},
+        )
+        cutoff = time.time() - retention - ARCHIVE_GRACE_SECONDS
+        # covers all trees under this handler's prefix
+        archive_prefix = self._get_archive_key("", "").rstrip("/") + "/"
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket_name, Prefix=archive_prefix):
+            for obj in page.get("Contents", []):
+                if obj["Key"] != key and obj["LastModified"].timestamp() < cutoff:
+                    client.delete_object(Bucket=self.bucket_name, Key=obj["Key"])
+
+    def get_file_archive_info(
+        self, tree: str, file_name: str
+    ) -> tuple[float, int] | None:
+        """Return the creation time and size of a media archive, if it exists."""
+        from botocore.exceptions import ClientError
+
+        from .s3 import get_client
+
+        client = get_client(self.endpoint_url)
+        key = self._get_archive_key(tree, file_name)
+        try:
+            head = client.head_object(Bucket=self.bucket_name, Key=key)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+        return head["LastModified"].timestamp(), head["ContentLength"]
+
+    def get_file_archive_url(
+        self, tree: str, file_name: str, retention: float
+    ) -> str | None:
+        """Return a presigned download URL for an unexpired media archive."""
+        from botocore.exceptions import ClientError
+
+        from .s3 import get_client
+
+        client = get_client(self.endpoint_url)
+        key = self._get_archive_key(tree, file_name)
+        try:
+            head = client.head_object(Bucket=self.bucket_name, Key=key)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+        created = head["LastModified"].timestamp()
+        if is_archive_expired(created, retention):
+            return None
+        download_name = get_archive_download_name(created)
+        return client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket_name,
+                "Key": key,
+                "ResponseContentType": "application/zip",
+                "ResponseContentDisposition": f'attachment; filename="{download_name}"',
+            },
+            ExpiresIn=ARCHIVE_URL_LIFETIME,
+        )
 
 
 def MediaHandler(base_dir: Optional[str]) -> MediaHandlerBase:
@@ -390,6 +605,7 @@ def check_quota_media(
         usage_dict = get_tree_usage(tree)
         assert usage_dict is not None, "Unexpected error while looking up usage data."
     usage = usage_dict["usage_media"]
+    assert usage is not None, "Unexpected error while looking up usage data."
     quota = usage_dict.get("quota_media")
     if quota is None:
         return

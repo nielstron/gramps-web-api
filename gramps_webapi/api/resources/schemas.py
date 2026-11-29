@@ -1,9 +1,10 @@
-"""Response schemas for the Gramps Web API.
+"""Shared request and response schemas for the Gramps Web API.
 
-Each class defines the shape of a response object and is used exclusively for
-OpenAPI documentation via flask-smorest ``@api_blueprint.response()``; they do
-**not** perform serialisation because most endpoints return a pre-built Flask
-``Response`` object that flask-smorest passes through unchanged.
+Response schemas define the shape of a response object and are used exclusively
+for OpenAPI documentation via flask-smorest ``@api_blueprint.response()``; they
+do **not** perform serialisation because most endpoints return a pre-built Flask
+``Response`` object that flask-smorest passes through unchanged. Reusable request
+schemas define and validate query arguments.
 
 All schemas set ``Meta.unknown = INCLUDE`` so that no data is silently dropped
 if one of these schemas is accidentally used for de-serialisation, and to avoid
@@ -13,7 +14,18 @@ Dependency order (leaf → root) is maintained so that forward-reference lambdas
 are needed only for genuinely circular pairs.
 """
 
-from marshmallow import INCLUDE, Schema, fields, validate
+import base64
+import binascii
+from urllib.parse import urlsplit
+
+from marshmallow import (
+    INCLUDE,
+    Schema,
+    ValidationError,
+    fields,
+    validate,
+    validates_schema,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -25,6 +37,71 @@ class _Base(Schema):
 
     class Meta:
         unknown = INCLUDE
+
+
+class DateFormatQueryArgs(Schema):
+    """Query argument for choosing a Gramps date display format."""
+
+    date_format = fields.Integer(
+        load_default=None,
+        validate=validate.Range(min=0),
+        metadata={
+            "description": (
+                "Gramps date format index. If omitted, the server's default "
+                "date format is used. 0 is ISO YYYY-MM-DD; higher values select "
+                "locale-specific formats."
+            )
+        },
+    )
+
+
+def validate_push_endpoint(value: str) -> str:
+    """Validate a browser-provided push endpoint without contacting it."""
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ValidationError("Invalid Web Push endpoint") from exc
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise ValidationError("Invalid Web Push endpoint")
+    hostname = parsed.hostname.casefold()
+    if hostname != "fcm.googleapis.com" and not any(
+        hostname.endswith(suffix)
+        for suffix in (
+            ".push.services.mozilla.com",
+            ".push.apple.com",
+            ".notify.windows.com",
+        )
+    ):
+        raise ValidationError("Invalid Web Push endpoint")
+    return value
+
+
+def push_key_validator(expected_bytes: int, prefix: bytes | None = None):
+    """Return a validator for a URL-safe base64 Web Push key."""
+
+    def validate_key(value: str) -> str:
+        try:
+            padding = "=" * (-len(value) % 4)
+            decoded = base64.b64decode(
+                value + padding,
+                altchars=b"-_",
+                validate=True,
+            )
+        except (binascii.Error, ValueError) as exc:
+            raise ValidationError("Invalid Web Push key") from exc
+        if len(decoded) != expected_bytes or (
+            prefix is not None and not decoded.startswith(prefix)
+        ):
+            raise ValidationError("Invalid Web Push key")
+        return value
+
+    return validate_key
 
 
 # ===========================================================================
@@ -504,6 +581,29 @@ class PlaceProfileSchema(_Base):
     )
     references = fields.Dict(
         metadata={"description": "References to this place from other objects."},
+    )
+
+
+class PlaceCoordinatesSchema(_Base):
+    """A place's handle, name, and coordinates."""
+
+    handle = fields.Str(
+        metadata={"description": "Unique identifier of the place."},
+    )
+    name = fields.Str(
+        metadata={"description": "Place name."},
+    )
+    lat = fields.Float(
+        allow_none=True,
+        metadata={
+            "description": "Latitude in decimal degrees, or null if missing or invalid."
+        },
+    )
+    long = fields.Float(
+        allow_none=True,
+        metadata={
+            "description": "Longitude in decimal degrees, or null if missing or invalid."
+        },
     )
 
 
@@ -1758,6 +1858,57 @@ class PersonExtendedSchema(_Base):
 # ===========================================================================
 
 
+class PushSubscriptionKeysSchema(Schema):
+    """Encryption keys from ``PushSubscription.toJSON()``."""
+
+    p256dh = fields.Str(
+        required=True,
+        validate=push_key_validator(65, b"\x04"),
+        metadata={"description": "P-256 ECDH public key for payload encryption."},
+    )
+    auth = fields.Str(
+        required=True,
+        validate=push_key_validator(16),
+        metadata={"description": "Authentication secret for payload encryption."},
+    )
+
+
+class PushSubscriptionBodySchema(Schema):
+    """Browser Web Push subscription payload."""
+
+    endpoint = fields.Str(
+        required=True,
+        validate=[validate.Length(min=1, max=4096), validate_push_endpoint],
+        metadata={"description": "HTTPS endpoint assigned by the push service."},
+    )
+    keys = fields.Nested(
+        PushSubscriptionKeysSchema,
+        required=True,
+        metadata={"description": "Encryption keys assigned to this subscription."},
+    )
+
+
+class PushSubscriptionDeleteSchema(Schema):
+    """Payload identifying the current browser subscription to delete."""
+
+    endpoint = fields.Str(
+        required=True,
+        metadata={"description": "Endpoint of the subscription to delete."},
+    )
+
+
+class PushSubscriptionConfigSchema(Schema):
+    """Public Web Push configuration for the current client."""
+
+    public_key = fields.Str(
+        required=True,
+        allow_none=True,
+        metadata={
+            "description": "VAPID public key, or null when Web Push is not configured."
+        },
+    )
+
+
 class JWTAccessTokensSchema(_Base):
     """Response containing both an access token and a refresh token."""
 
@@ -1821,6 +1972,14 @@ class OIDCConfigSchema(_Base):
     )
 
 
+class RegistrationConfigSchema(_Base):
+    """Registration configuration returned by the /register/config/ endpoint."""
+
+    enabled = fields.Bool(
+        metadata={"description": "Whether new users can register."},
+    )
+
+
 class OIDCTokenExchangeSchema(_Base):
     """Body of a POST to the /oidc/tokens/ exchange endpoint."""
 
@@ -1830,6 +1989,55 @@ class OIDCTokenExchangeSchema(_Base):
             "description": "Single-use code from the fragment of the OIDC login"
             " redirect."
         },
+    )
+    code_verifier = fields.Str(
+        required=False,
+        # RFC 7636, section 4.1
+        validate=validate.Regexp(r"^[A-Za-z0-9._~-]{43,128}$"),
+        metadata={
+            "description": "PKCE code verifier (RFC 7636), required for a code"
+            " issued to a native app redirect URI."
+        },
+    )
+
+
+class OIDCLinkSchema(_Base):
+    """Body of a POST to /oidc/link/."""
+
+    provider = fields.Str(
+        required=True,
+        metadata={"description": "ID of the OIDC provider to link, e.g. 'custom'."},
+    )
+
+
+class OIDCLinkTicketSchema(_Base):
+    """Ticket returned by /oidc/link/."""
+
+    ticket = fields.Str(
+        metadata={
+            "description": "Short-lived, single-use ticket to pass as `link` to"
+            " /oidc/login/."
+        },
+    )
+
+
+class OIDCLinkCompleteSchema(_Base):
+    """Body of a POST to /oidc/link/complete/."""
+
+    code = fields.Str(
+        required=True,
+        metadata={
+            "description": "Single-use `link_code` from the fragment of the"
+            " redirect after linking at the provider."
+        },
+    )
+
+
+class OIDCLinkedSchema(_Base):
+    """Result of a completed link."""
+
+    provider = fields.Str(
+        metadata={"description": "ID of the OIDC provider that was linked."},
     )
 
 
@@ -1968,6 +2176,82 @@ class ObjectChangeSchema(_Base):
     )
 
 
+class FilterRuleParamOptionSchema(_Base):
+    """One allowed value of a filter rule parameter of type 'select'."""
+
+    value = fields.Str(
+        metadata={"description": "Value to pass in the rule's values."},
+    )
+    label = fields.Str(
+        metadata={
+            "description": "Display label of the value, in the requested locale."
+        },
+    )
+
+
+class FilterRuleParamTypeSchema(_Base):
+    """Type of the value a filter rule parameter expects."""
+
+    type = fields.Str(
+        validate=validate.OneOf(
+            [
+                "text",
+                "boolean",
+                "integer",
+                "date",
+                "datetime",
+                "id",
+                "filter",
+                "tag",
+                "select",
+                "gramps_type",
+                "goql",
+            ]
+        ),
+        metadata={
+            "description": "Kind of value: 'text'; 'boolean' ('1' or '0'); "
+            "'integer'; 'date' (a Gramps date string); 'datetime' "
+            "('YYYY-MM-DD HH:MM:SS', time optional); 'id' (Gramps ID of an "
+            "object in 'namespace'); 'filter' (name of a custom filter in "
+            "'namespace'); 'tag' (tag name); 'select' (one of 'options'); "
+            "'gramps_type' (a type from 'default_types' or 'custom_types'); "
+            "'goql' (a GOQL expression for the rule's namespace)."
+        },
+    )
+    namespace = fields.Str(
+        metadata={"description": "Object namespace for types 'id' and 'filter'."},
+    )
+    min = fields.Int(
+        metadata={"description": "Minimum value for type 'integer'."},
+    )
+    max = fields.Int(
+        metadata={"description": "Maximum value for type 'integer', if any."},
+    )
+    options = fields.List(
+        fields.Nested(FilterRuleParamOptionSchema),
+        metadata={"description": "Allowed values for type 'select'."},
+    )
+    custom = fields.Bool(
+        metadata={
+            "description": "True if the rule defines its own input for this "
+            "parameter in the Gramps filter editor and the format of its value "
+            "is unknown. Absent otherwise."
+        },
+    )
+    default_types = fields.Str(
+        metadata={
+            "description": "For type 'gramps_type': datatype of the "
+            "/types/default/{datatype} endpoint listing the standard values."
+        },
+    )
+    custom_types = fields.Str(
+        metadata={
+            "description": "For type 'gramps_type': datatype of the "
+            "/types/custom/{datatype} endpoint listing the custom values."
+        },
+    )
+
+
 class FilterRuleDescriptionSchema(_Base):
     """Description of a built-in Gramps filter rule."""
 
@@ -1986,6 +2270,10 @@ class FilterRuleDescriptionSchema(_Base):
     )
     rule = fields.Str(
         metadata={"description": "Internal rule class name."},
+    )
+    types = fields.List(
+        fields.Nested(FilterRuleParamTypeSchema),
+        metadata={"description": "Types of the rule's parameters, one per label."},
     )
 
 
@@ -2103,9 +2391,16 @@ class RelationshipItemSchema(_Base):
 class RelationshipPathStepSchema(_Base):
     """One person-to-person step through a family."""
 
-    from_handle = fields.Str(required=True)
-    to_handle = fields.Str(required=True)
-    family_handle = fields.Str(required=True)
+    from_handle = fields.Str(
+        required=True, metadata={"description": "Handle of the source person."}
+    )
+    to_handle = fields.Str(
+        required=True, metadata={"description": "Handle of the destination person."}
+    )
+    family_handle = fields.Str(
+        required=True,
+        metadata={"description": "Handle of the family linking the two people."},
+    )
     relation = fields.Str(
         required=True,
         metadata={
@@ -2123,10 +2418,53 @@ class RelationshipPathStepSchema(_Base):
 class RelationshipPathSchema(_Base):
     """A shortest path through the family graph."""
 
-    connected = fields.Bool(required=True)
-    person_handles = fields.List(fields.Str(), required=True)
-    family_handles = fields.List(fields.Str(), required=True)
-    steps = fields.List(fields.Nested(RelationshipPathStepSchema()), required=True)
+    connected = fields.Bool(
+        required=True,
+        metadata={"description": "Whether the two people are connected at all."},
+    )
+    person_handles = fields.List(
+        fields.Str(),
+        required=True,
+        metadata={"description": "Handles of the people on the path, in order."},
+    )
+    family_handles = fields.List(
+        fields.Str(),
+        required=True,
+        metadata={"description": "Handles of the families traversed, in order."},
+    )
+    steps = fields.List(
+        fields.Nested(RelationshipPathStepSchema()),
+        required=True,
+        metadata={"description": "The person-to-person steps of the path."},
+    )
+
+
+class RelationshipLinkPathStepSchema(_Base):
+    """One person on a chain of family links."""
+
+    handle = fields.Str(metadata={"description": "Handle of the person."})
+    link = fields.Str(
+        allow_none=True,
+        validate=validate.OneOf(["parent", "child", "spouse", "sibling"]),
+        metadata={
+            "description": "How the person is linked to the person before them (null for the first person)."
+        },
+    )
+    relationship_string = fields.Str(
+        allow_none=True,
+        metadata={
+            "description": "Relationship to the first person, or null when it has no name."
+        },
+    )
+
+
+class RelationshipLinkPathSchema(_Base):
+    """A chain of family links between two people."""
+
+    steps = fields.List(
+        fields.Nested(RelationshipLinkPathStepSchema),
+        metadata={"description": "The people on the path, starting with person 1."},
+    )
 
 
 class ObjectCountsSchema(_Base):
@@ -2142,6 +2480,61 @@ class ObjectCountsSchema(_Base):
     repositories = fields.Float(metadata={"description": "Number of repositories."})
     sources = fields.Float(metadata={"description": "Number of sources."})
     tags = fields.Float(metadata={"description": "Number of tags."})
+
+
+class ImportResultSchema(ObjectCountsSchema):
+    """Result of a file import: object counts plus importer diagnostics."""
+
+    messages = fields.List(
+        fields.Str(),
+        metadata={
+            "description": (
+                "Diagnostic messages emitted by the importer, e.g. the GEDCOM "
+                "import report listing lines that could not be parsed. Empty for "
+                "importers that emit no diagnostics. Also returned for a dry run, "
+                "where it describes what a real import would report. A long "
+                "report is truncated, with a final line stating how much was "
+                "omitted."
+            )
+        },
+    )
+    index_tasks = fields.List(
+        fields.Nested(lambda: TaskReferenceSchema()),
+        metadata={
+            "description": (
+                "Background tasks updating the search indices after the import. "
+                "The import is complete when this result is returned; search "
+                "results may be incomplete until these tasks have finished. "
+                "Empty when the server runs without a task queue, in which case "
+                "the indices were already updated. Absent for a dry run."
+            )
+        },
+    )
+
+
+class ExportResultSchema(_Base):
+    """Result of a file export: where to fetch the file, plus exporter diagnostics."""
+
+    file_name = fields.Str(
+        metadata={"description": "Name of the exported file on the server."},
+    )
+    file_type = fields.Str(
+        metadata={"description": "Extension of the exported file, e.g. `.ged`."},
+    )
+    url = fields.Str(
+        metadata={"description": "URL to download the exported file from."},
+    )
+    messages = fields.List(
+        fields.Str(),
+        metadata={
+            "description": (
+                "What the exporter left out, one line each, e.g. attributes the "
+                "GEDCOM 7 export has no place for. Empty for exporters that "
+                "report nothing, which is all but GEDCOM 7. A long report is "
+                "truncated, with a final line stating how much was omitted."
+            )
+        },
+    )
 
 
 class ResearcherSchema(_Base):
@@ -2231,10 +2624,15 @@ class ServerSchema(_Base):
         metadata={"description": "Language codes available for OCR."},
     )
     semantic_search = fields.Bool(
-        metadata={"description": "Whether semantic search is available."},
+        metadata={
+            "description": "Always false: semantic search was removed in version 3.25.0."
+        },
     )
     chat = fields.Bool(
         metadata={"description": "Whether the AI chat endpoint is available."},
+    )
+    chat_vision = fields.Bool(
+        metadata={"description": "Whether images can be attached to AI chat queries."},
     )
     face_detection = fields.Bool(
         metadata={
@@ -2271,6 +2669,12 @@ class ServerSchema(_Base):
             " thumbnail endpoints."
         },
     )
+    backups = fields.Boolean(
+        metadata={
+            "description": "Whether a backup directory is configured. If false,"
+            " backups can't be created or stored, only restored from an upload."
+        },
+    )
     rate_limit_media_archive = fields.List(
         fields.Nested(RateLimitSchema),
         metadata={
@@ -2278,21 +2682,35 @@ class ServerSchema(_Base):
             " download. All of the limits apply simultaneously."
         },
     )
-
-
-class MetadataSchema(_Base):
-    """Server and database metadata returned by /api/metadata/."""
-
-    database = fields.Dict(
-        metadata={"description": "Information about the active database."},
+    backup_keep = fields.Int(
+        metadata={
+            "description": "Number of stored backups kept per tree. Creating a"
+            " backup deletes the oldest ones beyond this number. Absent if"
+            " backups are not configured."
+        },
     )
-    default_person = fields.Str(
-        metadata={"description": "Handle of the default person."},
+    rate_limit_backup = fields.List(
+        fields.Nested(RateLimitSchema),
+        metadata={
+            "description": "Rate limits, per tree, for creating a backup. All of"
+            " the limits apply simultaneously. Absent if backups are not"
+            " configured."
+        },
     )
+
+
+class MetadataServerSchema(_Base):
+    """Tree-independent metadata returned by /api/metadata/server/.
+
+    These sections are also part of /api/metadata/, with the same shape.
+    """
+
     deprecations = fields.List(
         fields.Nested(DeprecationSchema),
         metadata={
-            "description": "Deprecated configuration options in use (admins only)."
+            "description": "Deprecated configuration options in use. Only returned"
+            " for users with permission to view settings, and for tree owners in"
+            " single-tree deployments."
         },
     )
     gramps = fields.Dict(
@@ -2301,14 +2719,31 @@ class MetadataSchema(_Base):
     gramps_webapi = fields.Dict(
         metadata={"description": "Information about the Gramps Web API version."},
     )
-    gramps_ql = fields.Dict(
-        metadata={"description": "Information about the Gramps QL library."},
+    gramps_object_query_language = fields.Dict(
+        metadata={
+            "description": "Information about the Gramps Object Query Language library."
+        },
     )
-    object_ql = fields.Dict(
-        metadata={"description": "Information about the Object QL library."},
+    yclade = fields.Dict(
+        metadata={"description": "Information about the yclade library."},
     )
     locale = fields.Dict(
         metadata={"description": "Information about the active locale."},
+    )
+    server = fields.Nested(
+        ServerSchema,
+        metadata={"description": "Information about server capabilities."},
+    )
+
+
+class MetadataSchema(MetadataServerSchema):
+    """Server and database metadata returned by /api/metadata/."""
+
+    database = fields.Dict(
+        metadata={"description": "Information about the active database."},
+    )
+    default_person = fields.Str(
+        metadata={"description": "Handle of the default person."},
     )
     object_counts = fields.Nested(
         ObjectCountsSchema,
@@ -2320,10 +2755,6 @@ class MetadataSchema(_Base):
     )
     search = fields.Dict(
         metadata={"description": "Information about search-related libraries."},
-    )
-    server = fields.Nested(
-        ServerSchema,
-        metadata={"description": "Information about server capabilities."},
     )
     surnames = fields.List(
         fields.Str(),
@@ -2485,6 +2916,123 @@ class RestoreSummarySchema(_Base):
             )
         },
     )
+    index_tasks = fields.List(
+        fields.Nested(lambda: TaskReferenceSchema()),
+        metadata={
+            "description": (
+                "Background tasks updating the search indices after the restore. "
+                "The restore is complete when this result is returned; search "
+                "results may be incomplete until these tasks have finished. "
+                "Empty when the server runs without a task queue, in which case "
+                "the indices were already updated. Absent for a dry run."
+            )
+        },
+    )
+
+
+class BackupSchema(_Base):
+    """A stored backup archive."""
+
+    id = fields.Str(metadata={"description": "ID of the backup."})
+    size = fields.Integer(metadata={"description": "Size of the archive in bytes."})
+    restorable = fields.Boolean(
+        metadata={
+            "description": (
+                "Whether this server can restore the backup. False e.g. for a"
+                " backup made with a newer database schema, after a downgrade."
+            )
+        },
+    )
+    manifest = fields.Dict(
+        metadata={
+            "description": (
+                "The backup's manifest: when and from which tree it was made, "
+                "the versions, object counts and number of media files."
+            )
+        },
+    )
+
+
+class TreeSettingsRestoreSchema(_Base):
+    """Result of restoring the tree settings from a backup."""
+
+    changed = fields.Boolean(
+        metadata={
+            "description": "Whether the backup's tree settings differ from the current ones."
+        },
+    )
+
+
+class UsersRestoreSchema(_Base):
+    """Result of restoring the users from a backup."""
+
+    added = fields.List(
+        fields.Str(),
+        metadata={
+            "description": (
+                "Names of the users added to the tree, with a random password "
+                "and a role of at most owner. They log in after resetting "
+                "their password."
+            )
+        },
+    )
+    skipped = fields.List(
+        fields.Str(),
+        metadata={
+            "description": (
+                "Names of the users not added because a user with that name "
+                "already exists on the server, in any tree. Existing users are "
+                "never changed."
+            )
+        },
+    )
+
+
+class BackupRestoreResultSchema(_Base):
+    """Result of restoring a tree from a backup archive."""
+
+    manifest = fields.Dict(
+        metadata={
+            "description": (
+                "The backup's manifest: when and from which tree it was made, "
+                "the versions, object counts and media totals."
+            )
+        },
+    )
+    data = fields.Nested(
+        RestoreSummarySchema,
+        metadata={
+            "description": "Changeset of the family tree data. Absent if not selected."
+        },
+    )
+    missing_media = fields.List(
+        fields.Str(),
+        metadata={
+            "description": (
+                "Gramps IDs of the backup's media objects whose files don't "
+                "exist on the server. Media files are not part of the backup. "
+                "Absent if the data was not selected."
+            )
+        },
+    )
+    tree_settings = fields.Nested(
+        TreeSettingsRestoreSchema,
+        metadata={"description": "Absent if not selected."},
+    )
+    users = fields.Nested(
+        UsersRestoreSchema,
+        metadata={"description": "Absent if not selected."},
+    )
+    index_tasks = fields.List(
+        fields.Nested(lambda: TaskReferenceSchema()),
+        metadata={
+            "description": (
+                "Background tasks updating the search indices after the data "
+                "was restored, see the restore endpoint. Absent for a dry run "
+                "or if the data was not selected."
+            )
+        },
+    )
 
 
 class ReportHelpOptionSchema(_Base):
@@ -2533,7 +3081,7 @@ class ReportSchema(_Base):
 
 
 class SearchResultSchema(_Base):
-    """A single result from a full-text or semantic search."""
+    """A single result from a full-text search."""
 
     handle = fields.Str(
         metadata={"description": "Handle of the matching object."},
@@ -2546,6 +3094,23 @@ class SearchResultSchema(_Base):
     )
     score = fields.Float(
         metadata={"description": "Relevance score."},
+    )
+
+
+class ChatProposalSchema(_Base):
+    """Changes proposed by the AI assistant, awaiting the user's approval."""
+
+    summary = fields.List(
+        fields.Str(),
+        metadata={"description": "Plain-language description of each change."},
+    )
+    transaction = fields.List(
+        fields.Nested(TransactionSchema),
+        metadata={
+            "description": "Dry run of all changes. Nothing has been written; "
+            "to apply the changes, POST this to /transactions/, which rejects "
+            "them if any object has been modified in the meantime."
+        },
     )
 
 
@@ -2564,6 +3129,14 @@ class ChatResponseSchema(_Base):
         metadata={
             "description": "Serialized full message history for multi-turn conversations. "
             "Pass back in subsequent requests as message_history_raw to preserve tool call context."
+        },
+    )
+    proposal = fields.Nested(
+        ChatProposalSchema,
+        metadata={
+            "description": "Changes the assistant proposes, if any. Only "
+            "present if the server allows write proposals and the user may "
+            "add, edit and delete objects."
         },
     )
 
@@ -2722,12 +3295,21 @@ class DnaMatchSchema(_Base):
     relation = fields.Str(
         metadata={"description": "Estimated relationship to the matching person."},
     )
+    distance = fields.Int(
+        allow_none=True,
+        metadata={
+            "description": "Number of generations from the closest common ancestor "
+            "to the person plus the number to the matching person, or null if "
+            "they are unrelated or no relationship could be computed, e.g. "
+            "because the calculation aborted on a relationship loop."
+        },
+    )
     ancestor_handles = fields.List(
         fields.Str(),
         metadata={"description": "Handles of latest common ancestors."},
     )
     ancestor_profiles = fields.List(
-        fields.List(fields.Nested(PersonProfileSchema)),
+        fields.Nested(PersonProfileSchema),
         metadata={"description": "Profiles of latest common ancestors."},
     )
     segments = fields.List(
@@ -2905,6 +3487,184 @@ class TreeSchema(_Base):
 
 class TreeConfigSchema(_Base):
     """Per-tree configuration blob (free-form JSON object)."""
+
+
+class UserOIDCAccountSchema(_Base):
+    """An OIDC account linked to a user."""
+
+    id = fields.Int(
+        metadata={"description": "ID of the link, used to unlink the account."},
+    )
+    provider_id = fields.Str(
+        metadata={"description": "ID of the OIDC provider."},
+    )
+    subject_id = fields.Str(
+        metadata={"description": "Subject identifier of the user at the provider."},
+    )
+    email = fields.Str(
+        allow_none=True,
+        metadata={"description": "E-mail address reported by the provider."},
+    )
+    created_at = fields.DateTime(
+        metadata={"description": "Date and time the account was linked."},
+    )
+
+
+class UserOIDCUnlinkSchema(_Base):
+    """Request body for unlinking one's own OIDC account."""
+
+    password = fields.Str(
+        load_default=None,
+        metadata={
+            "description": "The user's current password. Required to unlink their"
+            " last OIDC account."
+        },
+    )
+
+
+class UserMergeSchema(_Base):
+    """Request body for merging a user into another one."""
+
+    source = fields.Str(
+        required=True,
+        validate=validate.Length(min=1),
+        metadata={
+            "description": "Name of the user to merge into the user in the path."
+            " This user is deleted."
+        },
+    )
+
+
+class UserSchema(_Base):
+    """Details about a user."""
+
+    name = fields.Str(
+        metadata={"description": "User name."},
+    )
+    user_id = fields.UUID(
+        metadata={"description": "Unique identifier of the user."},
+    )
+    email = fields.Str(
+        allow_none=True,
+        metadata={"description": "E-mail address of the user."},
+    )
+    full_name = fields.Str(
+        allow_none=True,
+        metadata={"description": "Full name of the user."},
+    )
+    role = fields.Int(
+        metadata={
+            "description": "Integer role ID: 5 admin, 4 owner, 3 editor,"
+            " 2 contributor, 1 member, 0 guest, -1 disabled, -2 unconfirmed."
+        },
+    )
+    tree = fields.Str(
+        allow_none=True,
+        metadata={
+            "description": "ID of the tree the user belongs to;"
+            " empty for treeless site admins."
+        },
+    )
+    oidc_accounts = fields.List(
+        fields.Nested(UserOIDCAccountSchema),
+        metadata={
+            "description": "OIDC accounts linked to the user. Only present if"
+            " OIDC is enabled and, for a single user, if the caller may view"
+            " other users."
+        },
+    )
+    account_source = fields.Str(
+        metadata={
+            "description": "Where the account comes from: `Local` or the"
+            " OIDC provider's display name. Only present in the user list"
+            " if OIDC is enabled."
+        },
+    )
+    has_password = fields.Bool(
+        metadata={
+            "description": "Whether the user has a password, as opposed to a"
+            " passwordless account. Only present for one's own user."
+        },
+    )
+
+
+# ===========================================================================
+# Bulk edit
+# ===========================================================================
+
+from .bulk_edit import EDIT_OPS, EDITABLE_NAMESPACES, TAG_OPS  # noqa: E402
+
+
+class EditOperationSchema(Schema):
+    """A single edit operation for POST /objects/edit-by-handle."""
+
+    op = fields.Str(
+        required=True,
+        validate=validate.OneOf(list(EDIT_OPS)),
+        metadata={
+            "description": "Operation: 'add_tag' or 'remove_tag' (require 'handle'), or 'set_private' (requires 'value')."
+        },
+    )
+    handle = fields.Str(
+        validate=validate.Length(min=1),
+        metadata={"description": "Handle of the tag to add or remove."},
+    )
+    value = fields.Boolean(
+        metadata={
+            "description": "Privacy to set. Only the primary object's privacy is changed, not that of its secondary objects (e.g. references)."
+        },
+    )
+
+    @validates_schema
+    def validate_fields(self, data, **kwargs):
+        """Require exactly the fields the operation uses."""
+        if data["op"] in TAG_OPS:
+            required, forbidden = "handle", "value"
+        else:
+            required, forbidden = "value", "handle"
+        if required not in data:
+            raise ValidationError(f"Missing for '{data['op']}'.", field_name=required)
+        if forbidden in data:
+            raise ValidationError(
+                f"Not allowed for '{data['op']}'.", field_name=forbidden
+            )
+
+
+class EditObjectsByHandleArgs(Schema):
+    """Request body for POST /objects/edit-by-handle."""
+
+    namespace = fields.Str(
+        required=True,
+        validate=validate.OneOf(EDITABLE_NAMESPACES),
+        metadata={"description": "Object type of the objects to edit (e.g. 'people')."},
+    )
+    handles = fields.List(
+        fields.Str(validate=validate.Length(min=1)),
+        required=True,
+        validate=validate.Length(min=1),
+        metadata={
+            "description": "List of handles of the objects to edit. Handles of objects that do not exist are skipped."
+        },
+    )
+    operations = fields.List(
+        fields.Nested(EditOperationSchema),
+        required=True,
+        validate=validate.Length(min=1),
+        metadata={
+            "description": "Operations to apply to each object, in order, in a single transaction."
+        },
+    )
+
+
+class EditObjectsByHandleQueryArgs(Schema):
+    """Query arguments for POST /objects/edit-by-handle."""
+
+    background = fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": "If true and Celery is configured, edit the objects in the background and return HTTP 202. Use this for anything but a few objects.",
+        },
+    )
 
 
 # ===========================================================================

@@ -6,6 +6,9 @@ from gramps_webapi.config import DefaultConfig
 DEFAULTS = {
     key: getattr(DefaultConfig, key) for key in dir(DefaultConfig) if key.isupper()
 }
+# the test package points this default at a temporary file (see tests/__init__.py),
+# restore the production default so it doesn't mask a custom SEARCH_INDEX_DIR
+DEFAULTS["SEARCH_INDEX_DB_URI"] = ""
 
 
 def test_default_config_is_not_deprecated():
@@ -34,6 +37,19 @@ def test_customized_search_index_dir_is_flagged():
     assert [d["option"] for d in check_deprecations(config, environ={})] == [
         "SEARCH_INDEX_DIR"
     ]
+
+
+def test_deprecations_do_not_disclose_config_values():
+    """Deprecations are exposed via the API, so they must only name options."""
+    config = {
+        **DEFAULTS,
+        "SEARCH_INDEX_DIR": "/data/index",
+        "DEFAULT_FROM_EMAIL": "gramps@example.com",
+    }
+    environ = {"POSTGRES_PASSWORD": "s3cret"}
+    for deprecation in check_deprecations(config, environ=environ):
+        for value in ["/data/index", "gramps@example.com", "s3cret"]:
+            assert value not in deprecation["message"], deprecation["option"]
 
 
 def test_email_use_tls_only_flagged_if_email_configured():
@@ -70,3 +86,27 @@ def test_email_use_tls_flagged_if_sender_stored_in_db():
     stored = {"DEFAULT_FROM_EMAIL": "gramps@example.com"}
     deprecations = check_deprecations(DEFAULTS, environ={}, get_option=stored.get)
     assert [d["option"] for d in deprecations] == ["EMAIL_USE_TLS"]
+
+
+def test_options_stored_in_db_are_flagged():
+    """Removed in 4.0, so each stored option has to move to the environment."""
+    deprecations = check_deprecations(
+        DEFAULTS, environ={}, db_options=["EMAIL_HOST", "BASE_URL"]
+    )
+    assert [d["option"] for d in deprecations] == ["BASE_URL", "EMAIL_HOST"]
+    assert deprecations[0]["replacement"] == ""
+    assert "set `BASE_URL` in the server configuration" in deprecations[0]["message"]
+
+
+def test_vector_embedding_model_flagged():
+    config = {**DEFAULTS, "VECTOR_EMBEDDING_MODEL": "some-model"}
+    deprecations = check_deprecations(config, environ={})
+    assert [d["option"] for d in deprecations] == ["VECTOR_EMBEDDING_MODEL"]
+    assert deprecations[0]["removed_in"] == "3.25.0"
+
+
+def test_postgresql_tree_backend_flagged():
+    deprecations = check_deprecations(DEFAULTS, environ={}, tree_backend="postgresql")
+    assert [d["option"] for d in deprecations] == ["PostgreSQL"]
+    for backend in ["sqlite", "sharedpostgresql"]:
+        assert check_deprecations(DEFAULTS, environ={}, tree_backend=backend) == []

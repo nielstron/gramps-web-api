@@ -29,6 +29,7 @@ from gramps.gen.dbstate import DbState
 
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import add_user, user_db
+from gramps_webapi.auth.const import ROLE_GUEST
 from gramps_webapi.const import (
     ENV_CONFIG_FILE,
     REPORT_DEFAULTS,
@@ -76,6 +77,19 @@ class TestReports(unittest.TestCase):
     def test_get_reports_without_help(self):
         """Test invalid parameters and values."""
         check_success(self, TEST_URL + "?include_help=0")
+
+    def test_get_reports_keeps_date_format(self):
+        """Test building the report options does not change the date format."""
+        check_success(self, TEST_URL)
+        rv = check_success(self, BASE_URL + "/living/9BXKQC1PVLPYFMD6IX/dates")
+        self.assertEqual(rv["birth"], "1999-04-11")
+
+    def test_get_reports_keeps_holiday_countries(self):
+        """Test building the report options does not add an empty country."""
+        check_success(self, TEST_URL)
+        rv = check_success(self, BASE_URL + "/holidays/")
+        self.assertNotIn("", rv)
+        self.assertEqual(rv, sorted(rv))
 
 
 class TestReportsReportId(unittest.TestCase):
@@ -147,6 +161,11 @@ class TestReportsReportIdFile(unittest.TestCase):
             self,
             TEST_URL + 'ancestor_report/file?options={"one_three": "four_two"}',
         )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'ancestor_report/file?options=["of"]',
+        )
+        check_invalid_semantics(self, TEST_URL + "ancestor_report/file?options=5")
 
     def test_get_reports_report_id_file_parameter_options_validate_semantics_booleans(
         self,
@@ -181,6 +200,54 @@ class TestReportsReportIdFile(unittest.TestCase):
             self,
             TEST_URL + 'ancestor_report/file?options={"maxgen": "2"}',
         )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'fan_chart/file?options={"maxgen": "12"}',
+        )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'fan_chart/file?options={"maxgen": "0"}',
+        )
+        check_success(
+            self,
+            TEST_URL + 'fan_chart/file?options={"maxgen": "11"}',
+        )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'fan_chart/file?options={"maxgen": "2.5"}',
+        )
+
+    def test_get_reports_report_id_file_parameter_options_validate_semantics_ids(
+        self,
+    ):
+        """Test options parameter Gramps ID validation."""
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'ancestor_report/file?options={"pid": "I9999"}',
+        )
+        check_success(
+            self,
+            TEST_URL + 'ancestor_report/file?options={"pid": "I0044"}',
+        )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'place_report/file?options={"places": "P0863 P9999"}',
+        )
+
+    def test_get_reports_report_id_file_parameter_options_validate_ids_guest(
+        self,
+    ):
+        """Test Gramps ID validation for a user without permission to view private records."""
+        check_success(
+            self,
+            TEST_URL + 'ancestor_report/file?options={"pid": "I0044"}',
+            role=ROLE_GUEST,
+        )
+        check_invalid_semantics(
+            self,
+            TEST_URL + 'ancestor_report/file?options={"pid": "I9999"}',
+            role=ROLE_GUEST,
+        )
 
     def test_get_reports_report_id_file_parameter_options_validate_semantics_lists(
         self,
@@ -212,12 +279,28 @@ class TestReportsReportIdFile(unittest.TestCase):
             self, TEST_URL + 'ancestor_report/file?options={"off": "odt"}', full=True
         )
         self.assertEqual(rv.mimetype, types_map[".odt"])
+        check_invalid_semantics(
+            self, TEST_URL + 'ancestor_report/file?options={"off": "xyz"}'
+        )
+        check_invalid_semantics(
+            self, TEST_URL + 'ancestor_report/file?options={"off": 5}'
+        )
 
     def test_get_reports_report_localized_content(self):
         """Test that localized output works."""
         rv = check_success(
             self,
             TEST_URL + 'ancestor_report/file?options={"off": "tex"}&locale=de',
+            full=True,
+        )
+        contents = rv.get_data(as_text=True)
+        assert "Ahnentafel Bericht für" in contents
+
+    def test_get_reports_report_localized_content_trans_option(self):
+        """Test that the report's own translation option is respected."""
+        rv = check_success(
+            self,
+            TEST_URL + 'ancestor_report/file?options={"off": "tex", "trans": "de"}',
             full=True,
         )
         contents = rv.get_data(as_text=True)

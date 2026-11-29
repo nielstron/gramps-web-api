@@ -23,6 +23,8 @@
 import unittest
 from urllib.parse import quote
 
+from gramps.gen.utils.grampslocale import GrampsLocale
+
 from . import BASE_URL, get_object_count, get_test_client
 from .checks import (
     check_boolean_parameter,
@@ -71,13 +73,13 @@ class TestPeople(unittest.TestCase):
         """Test some expected results returned."""
         rv = check_success(self, TEST_URL)
         # check first expected record
-        self.assertEqual(rv[0]["gramps_id"], "I2110")
-        self.assertEqual(rv[0]["primary_name"]["first_name"], "محمد")
-        self.assertEqual(rv[0]["primary_name"]["surname_list"][0]["surname"], "")
+        self.assertEqual(rv[0]["gramps_id"], "I0000")
+        self.assertEqual(rv[0]["primary_name"]["first_name"], "The First")
+        self.assertEqual(rv[0]["primary_name"]["surname_list"][0]["surname"], "Person")
         # check last expected record
-        self.assertEqual(rv[-1]["gramps_id"], "I0247")
-        self.assertEqual(rv[-1]["primary_name"]["first_name"], "Allen")
-        self.assertEqual(rv[-1]["primary_name"]["surname_list"][0]["surname"], "鈴木")
+        self.assertEqual(rv[-1]["gramps_id"], "I2156")
+        self.assertEqual(rv[-1]["primary_name"]["first_name"], "蘭")
+        self.assertEqual(rv[-1]["primary_name"]["surname_list"][0]["surname"], "賈")
 
     def test_get_people_validate_semantics(self):
         """Test invalid parameters and values."""
@@ -116,7 +118,9 @@ class TestPeople(unittest.TestCase):
 
     def test_get_people_parameter_handles_expected_result(self):
         """Test handles parameter returns only the requested objects."""
-        rv = check_success(self, TEST_URL + "?handles=GNUJQCL9MD64AM56OH,NRLKQCM1UUI9O8AMGQ")
+        rv = check_success(
+            self, TEST_URL + "?handles=GNUJQCL9MD64AM56OH,NRLKQCM1UUI9O8AMGQ"
+        )
         self.assertEqual(len(rv), 2)
         returned_handles = {obj["handle"] for obj in rv}
         self.assertIn("GNUJQCL9MD64AM56OH", returned_handles)
@@ -196,8 +200,8 @@ class TestPeople(unittest.TestCase):
         rv = check_boolean_parameter(
             self, TEST_URL + "?keys=handle,soundex", "soundex", join="&"
         )
-        self.assertEqual(rv[0]["soundex"], "Z000")
-        self.assertEqual(rv[244]["soundex"], "B260")
+        self.assertEqual(rv[0]["soundex"], "P625")
+        self.assertEqual(rv[244]["soundex"], "M650")
 
     def test_get_people_parameter_sort_validate_semantics(self):
         """Test invalid sort parameter and values."""
@@ -407,67 +411,15 @@ class TestPeople(unittest.TestCase):
             if item["gender"] == 1:
                 self.assertLess(len(item["family_list"]), 2)
 
-    def test_get_people_parameter_gql_validate_semantics(self):
-        """Test invalid rules syntax."""
-        check_invalid_semantics(self, TEST_URL + "?gql=()")
+    def test_get_people_parameter_gql_removed(self):
+        """Test the removed gql parameter is rejected."""
+        check_invalid_semantics(self, TEST_URL + "?gql=" + quote("gramps_id=I0044"))
 
-    def test_get_people_parameter_gql_handle(self):
-        """Test invalid rules syntax."""
-        rv = check_success(
-            self,
-            TEST_URL + "?gql=" + quote("gramps_id=I0044"),
+    def test_get_people_parameter_oql_removed(self):
+        """Test the removed oql parameter is rejected."""
+        check_invalid_semantics(
+            self, TEST_URL + "?oql=" + quote("person.gramps_id == 'I0044'")
         )
-        assert len(rv) == 1
-        assert rv[0]["gramps_id"] == "I0044"
-
-    def test_get_people_parameter_gql_like(self):
-        """Test invalid rules syntax."""
-        rv = check_success(
-            self,
-            TEST_URL + "?gql=" + quote("gramps_id ~ I004"),
-        )
-        assert len(rv) == 10
-
-    def test_get_people_parameter_gql_or(self):
-        """Test invalid rules syntax."""
-        rv = check_success(
-            self,
-            TEST_URL + "?gql=" + quote("(gramps_id ~ I004 or gramps_id ~ I003)"),
-        )
-        assert len(rv) == 20
-
-    def test_get_people_parameter_oql_validate_semantics(self):
-        """Test invalid rules syntax."""
-        check_invalid_semantics(self, TEST_URL + "?oql=(")
-
-    def test_get_people_parameter_oql_handle(self):
-        """Test equal field."""
-        rv = check_success(
-            self,
-            TEST_URL + "?oql=" + quote("person.gramps_id == 'I0044'"),
-        )
-        assert len(rv) == 1
-        assert rv[0]["gramps_id"] == "I0044"
-
-    def test_get_people_parameter_oql_like(self):
-        """Test string in field."""
-        rv = check_success(
-            self,
-            TEST_URL + "?oql=" + quote("'I004' in person.gramps_id"),
-        )
-        assert len(rv) == 10
-
-    def test_get_people_parameter_oql_or(self):
-        """Test two expr combined with or."""
-        rv = check_success(
-            self,
-            TEST_URL
-            + "?oql="
-            + quote(
-                "(person.gramps_id.startswith('I004') or person.gramps_id.startswith('I003'))"
-            ),
-        )
-        assert len(rv) == 20
 
     def test_get_people_parameter_extend_validate_semantics(self):
         """Test invalid extend parameter and values."""
@@ -968,7 +920,7 @@ class TestPeople(unittest.TestCase):
 
     def test_get_people_parameter_profile_expected_result_with_locale(self):
         """Test expected profile response for a locale."""
-        rv = check_success(self, TEST_URL + "?page=1&profile=all&locale=de")
+        rv = check_success(self, TEST_URL + "?gramps_id=I2110&profile=all&locale=de")
         self.assertEqual(rv[0]["profile"]["birth"]["age"], "0 Tage")
         self.assertEqual(rv[0]["profile"]["birth"]["type"], "Geburt")
         self.assertEqual(rv[0]["profile"]["families"][0]["relationship"], "Verheiratet")
@@ -980,7 +932,9 @@ class TestPeople(unittest.TestCase):
 
     def test_get_people_parameter_backlinks_expected_result(self):
         """Test backlinks expected result."""
-        rv = check_boolean_parameter(self, TEST_URL + "?page=1", "backlinks", join="&")
+        rv = check_boolean_parameter(
+            self, TEST_URL + "?gramps_id=I2110", "backlinks", join="&"
+        )
         self.assertIn("cc8205d874433c12fd8", rv[0]["backlinks"]["family"])
         self.assertIn("cc8205d87492b90b437", rv[0]["backlinks"]["family"])
 
@@ -1236,6 +1190,32 @@ class TestPeopleHandle(unittest.TestCase):
         """Test address dates are formatted in the profile."""
         rv = check_success(self, TEST_URL + "GNUJQCL9MD64AM56OH?profile=self")
         self.assertEqual(rv["profile"]["addresses"], [{"date_str": "2000-01-02"}])
+
+    def test_get_people_handle_parameter_date_format(self):
+        """Test custom date formatting and request isolation."""
+        custom = check_success(
+            self, TEST_URL + "0PWJQCZYFXOS0HGREE?profile=self&date_format=1"
+        )
+        self.assertNotEqual(custom["profile"]["birth"]["date"], "1906-09-05")
+
+        default = check_success(self, TEST_URL + "0PWJQCZYFXOS0HGREE?profile=self")
+        format_zero = check_success(
+            self, TEST_URL + "0PWJQCZYFXOS0HGREE?profile=self&date_format=0"
+        )
+        self.assertEqual(default["profile"]["birth"]["date"], "1906-09-05")
+        self.assertEqual(
+            default["profile"]["birth"]["date"], format_zero["profile"]["birth"]["date"]
+        )
+
+    def test_get_people_handle_parameter_date_format_german_locale(self):
+        """Test German date formats use German indices and numeric formatting."""
+        base_url = TEST_URL + "0PWJQCZYFXOS0HGREE?profile=self&locale=de"
+
+        numeric = check_success(self, base_url + "&date_format=1")
+        self.assertEqual(numeric["profile"]["birth"]["date"], "5.9.1906")
+
+        padded_numeric = check_success(self, base_url + "&date_format=6")
+        self.assertEqual(padded_numeric["profile"]["birth"]["date"], "05.09.1906")
 
     def test_get_people_handle_parameter_profile_expected_result_age(self):
         """Test profile parameter age option."""
@@ -1610,6 +1590,31 @@ class TestPeopleHandleTimeline(unittest.TestCase):
             for event in rv:
                 if "(" in event["label"]:
                     self.assertIn(relation, event["label"].lower())
+
+    def test_get_people_handle_timeline_parameter_relatives_with_locale(self):
+        """Test relatives filter and relationship strings with a locale."""
+        translate = GrampsLocale(lang="de").translation.sgettext
+        rv = check_success(
+            self,
+            TEST_URL + "1QTJQCP5QMT2X7YJDK/timeline?relatives=wife,husband&locale=de",
+        )
+        relationships = {
+            event["person"]["relationship"]
+            for event in rv
+            if event["person"].get("relationship") not in [None, "", "self"]
+        }
+        self.assertTrue(relationships)
+        self.assertTrue(
+            relationships <= {translate("wife"), translate("husband")},
+            relationships,
+        )
+
+    def test_get_people_handle_timeline_parameter_ancestors_with_locale(self):
+        """Test ancestors recursion does not depend on the locale."""
+        url = TEST_URL + "GNUJQCL9MD64AM56OH/timeline?ancestors=3"
+        rv_en = check_success(self, url)
+        rv_de = check_success(self, url + "&locale=de")
+        self.assertEqual(len(rv_en), len(rv_de))
 
     def test_get_people_handle_timeline_parameter_relative_events_validate_semantics(
         self,

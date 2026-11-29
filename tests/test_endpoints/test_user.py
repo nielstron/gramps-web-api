@@ -22,11 +22,13 @@
 import os
 import re
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from celery.result import AsyncResult
+from flask_jwt_extended import create_access_token
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
@@ -42,6 +44,7 @@ from gramps_webapi.auth import (
     get_all_user_details,
     get_guid,
     get_number_users,
+    get_pwhash,
     get_user_details,
     get_user_oidc_accounts,
     get_user_settings,
@@ -51,12 +54,15 @@ from gramps_webapi.auth import (
     user_db,
 )
 from gramps_webapi.auth.const import (
+    CLAIM_LIMITED_SCOPE,
     ROLE_ADMIN,
     ROLE_DISABLED,
     ROLE_MEMBER,
     ROLE_OWNER,
     ROLE_UNCONFIRMED,
+    SCOPE_RESET_PW,
 )
+from gramps_webapi.auth.passwords import PASSWORD_DISABLED
 from gramps_webapi.const import ENV_CONFIG_FILE, TEST_AUTH_CONFIG
 from gramps_webapi.dbmanager import WebDbManager
 
@@ -400,6 +406,37 @@ class TestUser(unittest.TestCase):
             )
         assert response.json == {}
         db.assert_not_called()
+
+    def test_set_password_of_passwordless_user_needs_lower_role(self):
+        """Without an old password to check, only a lower-ranked user's
+        password can be set by somebody else."""
+        for name, role in (("owner_nopw", ROLE_OWNER), ("member_nopw", ROLE_MEMBER)):
+            add_user(
+                name=name,
+                password="unused",
+                email=f"{name}@example.com",
+                role=role,
+                tree=self.tree,
+            )
+            user_db.session.query(User).filter_by(name=name).one().pwhash = (
+                PASSWORD_DISABLED
+            )
+        user_db.session.commit()
+        header = self._login_header()
+        rv = self.client.post(
+            BASE_URL + "/users/owner_nopw/password/change",
+            headers=header,
+            json={"new_password": "chosen password"},
+        )
+        assert rv.status_code == 403
+        assert get_pwhash("owner_nopw") == PASSWORD_DISABLED
+        rv = self.client.post(
+            BASE_URL + "/users/member_nopw/password/change",
+            headers=header,
+            json={"new_password": "chosen password"},
+        )
+        assert rv.status_code == 201, rv.text
+        assert get_pwhash("member_nopw") != PASSWORD_DISABLED
 
     def _invite(self, email="invite@example.com", role=ROLE_MEMBER):
         with patch("gramps_webapi.api.resources.invitations.run_task") as task:
@@ -872,6 +909,7 @@ class TestUser(unittest.TestCase):
                 "full_name": None,
                 "tree": self.tree,
                 "has_password": True,
+                "user_id": ANY,
             },
         )
         # user cannot view others
@@ -894,6 +932,7 @@ class TestUser(unittest.TestCase):
                 "role": ROLE_MEMBER,
                 "full_name": None,
                 "tree": self.tree,
+                "user_id": ANY,
             },
         )
         # owner cannot view other tree
@@ -922,6 +961,7 @@ class TestUser(unittest.TestCase):
                 "role": ROLE_MEMBER,
                 "full_name": None,
                 "tree": self.tree2,
+                "user_id": ANY,
             },
         )
 
@@ -1014,6 +1054,183 @@ class TestUser(unittest.TestCase):
         # user2 belongs to tree2; owner of tree1 must not see them
         assert rv.json == []
 
+    def _get_token(self, username, password="123"):
+        """Return an access token for the given user."""
+        rv = self.client.post(
+            BASE_URL + "/token/", json={"username": username, "password": password}
+        )
+        assert rv.status_code == 200
+        return rv.json["access_token"]
+
+    def test_show_users_exposes_user_id(self):
+        """The user ID is part of the response, so it can be fed back as a filter."""
+        token_owner = self._get_token("owner")
+        rv = self.client.get(
+            BASE_URL + "/users/",
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        assert rv.status_code == 200
+        user_ids = {user["name"]: user["user_id"] for user in rv.json}
+        assert set(user_ids) == {"admin", "user", "owner"}
+        # the ID from the list response round-trips into the user_id filter
+        rv = self.client.get(
+            BASE_URL + f"/users/?user_id={user_ids['user']}",
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        assert rv.status_code == 200
+        assert [user["name"] for user in rv.json] == ["user"]
+
+    def test_show_own_user_exposes_user_id(self):
+        """GET /api/users/-/ returns the own user's ID."""
+        token_user = self._get_token("user")
+        rv = self.client.get(
+            BASE_URL + "/users/-/",
+            headers={"Authorization": f"Bearer {token_user}"},
+        )
+        assert rv.status_code == 200
+        assert uuid.UUID(rv.json["user_id"])
+
+    def test_show_users_filter_by_tree_as_admin(self):
+        """A site admin can restrict the user list to a single tree."""
+        token_admin = self._get_token("admin")
+        rv = self.client.get(
+            BASE_URL + f"/users/?tree={self.tree2}",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual(set(user["name"] for user in rv.json), {"user2", "owner2"})
+        assert all(user["tree"] == self.tree2 for user in rv.json)
+        # without the filter, all trees are returned
+        rv = self.client.get(
+            BASE_URL + "/users/",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual(
+            set(user["name"] for user in rv.json),
+            {"admin", "user", "user2", "owner", "owner2"},
+        )
+
+    def test_show_users_filter_by_own_tree_as_owner(self):
+        """A tree owner may filter by their own tree, which changes nothing."""
+        token_owner = self._get_token("owner")
+        rv = self.client.get(
+            BASE_URL + f"/users/?tree={self.tree}",
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual(
+            set(user["name"] for user in rv.json), {"admin", "user", "owner"}
+        )
+
+    def test_show_users_filter_by_other_tree_as_owner(self):
+        """A tree owner must not be able to list another tree's users."""
+        token_owner = self._get_token("owner")
+        rv = self.client.get(
+            BASE_URL + f"/users/?tree={self.tree2}",
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        assert rv.status_code == 403
+
+    def test_show_users_filter_by_unknown_tree(self):
+        """An unknown tree ID is a 422 for admins, but a 403 for others.
+
+        Users without access to other trees must not learn which tree IDs exist.
+        """
+        for username, status_code in [("admin", 422), ("owner", 403)]:
+            token = self._get_token(username)
+            rv = self.client.get(
+                BASE_URL + "/users/?tree=not_exists",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert rv.status_code == status_code, username
+
+    def test_show_users_filter_by_role(self):
+        """The user list can be restricted to one or several roles."""
+        token_admin = self._get_token("admin")
+        rv = self.client.get(
+            BASE_URL + f"/users/?role={ROLE_OWNER}",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual(set(user["name"] for user in rv.json), {"owner", "owner2"})
+        # several roles at once, as for a moderation queue
+        rv = self.client.get(
+            BASE_URL + f"/users/?role={ROLE_MEMBER},{ROLE_ADMIN}",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual(
+            set(user["name"] for user in rv.json), {"user", "user2", "admin"}
+        )
+        # a role nobody has yields an empty list
+        rv = self.client.get(
+            BASE_URL + f"/users/?role={ROLE_UNCONFIRMED}",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        assert rv.json == []
+
+    def test_show_users_filter_by_role_and_tree(self):
+        """The role and tree filters compose."""
+        token_admin = self._get_token("admin")
+        rv = self.client.get(
+            BASE_URL + f"/users/?tree={self.tree2}&role={ROLE_OWNER}",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        self.assertEqual([user["name"] for user in rv.json], ["owner2"])
+
+    def test_show_users_filter_by_role_respects_tree_scope(self):
+        """A role filter must not let a non-admin see other trees' users."""
+        token_owner = self._get_token("owner")
+        rv = self.client.get(
+            BASE_URL + f"/users/?role={ROLE_OWNER}",
+            headers={"Authorization": f"Bearer {token_owner}"},
+        )
+        assert rv.status_code == 200
+        # owner2 belongs to tree2 and must not appear
+        self.assertEqual([user["name"] for user in rv.json], ["owner"])
+
+    def test_show_users_filter_by_invalid_role(self):
+        """A non-integer role is rejected."""
+        token_admin = self._get_token("admin")
+        rv = self.client.get(
+            BASE_URL + "/users/?role=owner",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 422
+
+    def test_show_users_pagination(self):
+        """Users are paged on request and the total count is in the header."""
+        token_admin = self._get_token("admin")
+        # all five users, sorted by name, when no page is requested
+        rv = self.client.get(
+            BASE_URL + "/users/",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        all_names = [user["name"] for user in rv.json]
+        self.assertEqual(all_names, ["admin", "owner", "owner2", "user", "user2"])
+        assert rv.headers["X-Total-Count"] == "5"
+        # paging returns a slice, but the total count stays the same
+        for page, expected in [(1, all_names[:2]), (2, all_names[2:4]), (3, ["user2"])]:
+            rv = self.client.get(
+                BASE_URL + f"/users/?page={page}&pagesize=2",
+                headers={"Authorization": f"Bearer {token_admin}"},
+            )
+            assert rv.status_code == 200
+            self.assertEqual([user["name"] for user in rv.json], expected)
+            assert rv.headers["X-Total-Count"] == "5"
+        # the count reflects the tree filter
+        rv = self.client.get(
+            BASE_URL + f"/users/?tree={self.tree2}&page=1&pagesize=1",
+            headers={"Authorization": f"Bearer {token_admin}"},
+        )
+        assert rv.status_code == 200
+        assert len(rv.json) == 1
+        assert rv.headers["X-Total-Count"] == "2"
+
     def test_edit_user(self):
         rv = self.client.post(
             BASE_URL + "/token/", json={"username": "user", "password": "123"}
@@ -1047,6 +1264,7 @@ class TestUser(unittest.TestCase):
                 "full_name": "My Name",
                 "tree": self.tree,
                 "has_password": True,
+                "user_id": ANY,
             },
         )
         # user cannot change others
@@ -1076,6 +1294,7 @@ class TestUser(unittest.TestCase):
                 "role": ROLE_MEMBER,
                 "full_name": "His Name",
                 "tree": self.tree,
+                "user_id": ANY,
             },
         )
 
@@ -1194,6 +1413,7 @@ class TestUser(unittest.TestCase):
                 "full_name": "New Name",
                 "name": "new_user",
                 "tree": self.tree,
+                "user_id": ANY,
             },
         )
         # check token for new user
@@ -1343,6 +1563,7 @@ class TestUser(unittest.TestCase):
                     "full_name": "New Name",
                     "name": "new_user_2",
                     "tree": self.tree,
+                    "user_id": ANY,
                 },
             )
             # new user cannot get token
@@ -1350,6 +1571,202 @@ class TestUser(unittest.TestCase):
                 BASE_URL + "/token/", json={"username": "new_user_2", "password": "abc"}
             )
             assert rv.status_code == 403
+
+    def test_register_user_local_auth_disabled(self):
+        body = {
+            "email": "new_4@example.com",
+            "full_name": "New Name",
+            "password": "abc",
+            "tree": self.tree,
+        }
+        body_without_tree = {k: v for k, v in body.items() if k != "tree"}
+        with self.app.app_context():
+            number_users = get_number_users()
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            mock_smtp_instance = MagicMock()
+            mock_smtp.return_value = mock_smtp_instance
+            # OIDC with local authentication disabled: no registration
+            with patch.dict(
+                self.app.config,
+                {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True},
+            ):
+                rv = self.client.post(
+                    BASE_URL + "/users/new_user_4/register/", json=body
+                )
+                assert rv.status_code == 405
+                # 405 also without a tree in the multi-tree setup, not 422
+                rv = self.client.post(
+                    BASE_URL + "/users/new_user_4/register/",
+                    json=body_without_tree,
+                )
+                assert rv.status_code == 405
+            mock_smtp.assert_not_called()
+            with self.app.app_context():
+                assert get_number_users() == number_users
+            # the setting has no effect while OIDC is disabled
+            with patch.dict(
+                self.app.config,
+                {"OIDC_ENABLED": False, "OIDC_DISABLE_LOCAL_AUTH": True},
+            ):
+                rv = self.client.post(
+                    BASE_URL + "/users/new_user_4/register/", json=body
+                )
+            assert rv.status_code == 201
+            mock_smtp_instance.send_message.assert_called_once()
+
+    def test_registration_config(self):
+        url = BASE_URL + "/register/config/"
+        # no authentication needed; without a tree, owners of any tree count
+        rv = self.client.get(url)
+        assert rv.status_code == 200
+        assert rv.json == {"enabled": True}
+        rv = self.client.get(url, query_string={"tree": self.tree})
+        assert rv.status_code == 200
+        assert rv.json == {"enabled": True}
+        # unknown tree: disabled rather than an error
+        rv = self.client.get(url, query_string={"tree": "doesnotexist"})
+        assert rv.status_code == 200
+        assert rv.json == {"enabled": False}
+        with patch.dict(self.app.config, {"REGISTRATION_DISABLED": True}):
+            rv = self.client.get(url, query_string={"tree": self.tree})
+            assert rv.json == {"enabled": False}
+        with patch.dict(
+            self.app.config,
+            {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True},
+        ):
+            rv = self.client.get(url, query_string={"tree": self.tree})
+            assert rv.json == {"enabled": False}
+
+    def test_registration_config_tree_without_owner(self):
+        with self.app.app_context():
+            dbpath, _ = self.dbman.create_new_db_cli("No Owner", dbid="sqlite")
+            tree = os.path.basename(dbpath)
+        rv = self.client.get(
+            BASE_URL + "/register/config/", query_string={"tree": tree}
+        )
+        assert rv.status_code == 200
+        assert rv.json == {"enabled": False}
+        # agrees with an actual registration attempt
+        rv = self.client.post(
+            BASE_URL + "/users/new_user_5/register/",
+            json={
+                "email": "new_5@example.com",
+                "full_name": "New Name",
+                "password": "abc",
+                "tree": tree,
+            },
+        )
+        assert rv.status_code == 405
+
+    def test_add_user_local_auth_disabled(self):
+        rv = self.client.post(
+            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+        )
+        assert rv.status_code == 200
+        header = {"Authorization": f"Bearer {rv.json['access_token']}"}
+        body = {
+            "email": "new_5@example.com",
+            "role": ROLE_MEMBER,
+            "full_name": "My Name",
+            "password": "abc",
+        }
+        with self.app.app_context():
+            number_users = get_number_users()
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                BASE_URL + "/users/new_user_5/", headers=header, json=body
+            )
+        assert rv.status_code == 405
+        with self.app.app_context():
+            assert get_number_users() == number_users
+        # the setting has no effect while OIDC is disabled
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": False, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                BASE_URL + "/users/new_user_5/", headers=header, json=body
+            )
+        assert rv.status_code == 201
+
+    def test_change_password_local_auth_disabled(self):
+        rv = self.client.post(
+            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+        )
+        assert rv.status_code == 200
+        header = {"Authorization": f"Bearer {rv.json['access_token']}"}
+        body = {"old_password": "123", "new_password": "456"}
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                BASE_URL + "/users/-/password/change", headers=header, json=body
+            )
+        assert rv.status_code == 405
+        # the password is unchanged
+        rv = self.client.post(
+            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+        )
+        assert rv.status_code == 200
+        # the setting has no effect while OIDC is disabled
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": False, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                BASE_URL + "/users/-/password/change", headers=header, json=body
+            )
+        assert rv.status_code == 201
+
+    def test_reset_password_local_auth_disabled(self):
+        with self.app.app_context():
+            token = create_access_token(
+                identity=str(get_guid(name="user")),
+                additional_claims={
+                    "old_hash": get_pwhash("user"),
+                    CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+                },
+            )
+        header = {"Authorization": f"Bearer {token}"}
+        with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
+            mock_smtp_instance = MagicMock()
+            mock_smtp.return_value = mock_smtp_instance
+            with patch.dict(
+                self.app.config,
+                {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True},
+            ):
+                rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
+                assert rv.status_code == 405
+                rv = self.client.get(
+                    BASE_URL + "/users/-/password/reset/", headers=header
+                )
+                assert rv.status_code == 405
+                rv = self.client.post(
+                    BASE_URL + "/users/-/password/reset/",
+                    headers=header,
+                    json={"new_password": "789"},
+                )
+                assert rv.status_code == 405
+            mock_smtp.assert_not_called()
+            # the password is unchanged
+            rv = self.client.post(
+                BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            )
+            assert rv.status_code == 200
+            # the setting has no effect while OIDC is disabled
+            with patch.dict(
+                self.app.config,
+                {"OIDC_ENABLED": False, "OIDC_DISABLE_LOCAL_AUTH": True},
+            ):
+                rv = self.client.post(BASE_URL + "/users/user/password/reset/trigger/")
+                assert rv.status_code == 201
+                mock_smtp_instance.send_message.assert_called_once()
+                rv = self.client.post(
+                    BASE_URL + "/users/-/password/reset/",
+                    headers=header,
+                    json={"new_password": "789"},
+                )
+                assert rv.status_code == 201
 
     def test_confirm_email(self):
         with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
@@ -1409,6 +1826,7 @@ class TestUser(unittest.TestCase):
                     "full_name": "New Name",
                     "name": "new_user_3",
                     "tree": self.tree,
+                    "user_id": ANY,
                 },
             )
             # try getting list of people with email confirmation token
@@ -1673,6 +2091,80 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 200
         assert get_user_details("owner") is None
 
+    def test_edit_higher_role_forbidden(self):
+        """An owner may not edit, demote or delete a site admin in their tree."""
+        # "owner" and "admin" both belong to self.tree
+        rv = self.client.post(
+            BASE_URL + "/token/",
+            json={"username": "owner", "password": "123"},
+        )
+        assert rv.status_code == 200
+        token_owner = rv.json["access_token"]
+        headers = {"Authorization": f"Bearer {token_owner}"}
+        # changing the e-mail address would allow a takeover by password reset
+        rv = self.client.put(
+            BASE_URL + "/users/admin/",
+            headers=headers,
+            json={"email": "takeover@example.com"},
+        )
+        assert rv.status_code == 403
+        rv = self.client.put(
+            BASE_URL + "/users/admin/", headers=headers, json={"role": ROLE_DISABLED}
+        )
+        assert rv.status_code == 403
+        rv = self.client.post(
+            BASE_URL + "/users/admin/password/change",
+            headers=headers,
+            json={"old_password": "123", "new_password": "456"},
+        )
+        assert rv.status_code == 403
+        rv = self.client.delete(BASE_URL + "/users/admin/", headers=headers)
+        assert rv.status_code == 403
+        details = get_user_details("admin")
+        assert details["email"] == "admin@example.com"
+        assert details["role"] == ROLE_ADMIN
+
+    def test_edit_by_unknown_caller_forbidden(self):
+        """A caller whose own user cannot be found is refused, not let through."""
+        with self.app.app_context():
+            add_user(name="owner3", password="123", role=ROLE_OWNER, tree=self.tree)
+        rv = self.client.post(
+            BASE_URL + "/token/",
+            json={"username": "owner3", "password": "123"},
+        )
+        assert rv.status_code == 200
+        token_owner = rv.json["access_token"]
+        with self.app.app_context():
+            delete_user("owner3")
+        rv = self.client.put(
+            BASE_URL + "/users/admin/",
+            headers={"Authorization": f"Bearer {token_owner}"},
+            json={"email": "takeover@example.com"},
+        )
+        assert rv.status_code == 403
+        assert get_user_details("admin")["email"] == "admin@example.com"
+
+    def test_edit_equal_role_allowed(self):
+        """An owner may edit and delete another owner of their tree."""
+        with self.app.app_context():
+            add_user(name="owner3", password="123", role=ROLE_OWNER, tree=self.tree)
+        rv = self.client.post(
+            BASE_URL + "/token/",
+            json={"username": "owner", "password": "123"},
+        )
+        assert rv.status_code == 200
+        token_owner = rv.json["access_token"]
+        headers = {"Authorization": f"Bearer {token_owner}"}
+        rv = self.client.put(
+            BASE_URL + "/users/owner3/",
+            headers=headers,
+            json={"email": "owner3@example.com"},
+        )
+        assert rv.status_code == 200
+        rv = self.client.delete(BASE_URL + "/users/owner3/", headers=headers)
+        assert rv.status_code == 200
+        assert get_user_details("owner3") is None
+
     def test_add_users(self):
         rv = self.client.post(
             BASE_URL + "/token/",
@@ -1805,6 +2297,34 @@ class TestUserCreateOwner(unittest.TestCase):
             assert get_number_users() == 1
         rv = self.client.get(f"{BASE_URL}/token/create_owner/")
         assert rv.status_code == 405
+
+    def test_create_admin_local_auth_disabled(self):
+        self._delete_users()
+        rv = self.client.get(f"{BASE_URL}/token/create_owner/")
+        assert rv.status_code == 200
+        header = {"Authorization": f"Bearer {rv.json['access_token']}"}
+        body = {
+            "password": "123",
+            "email": "test@example.com",
+            "full_name": "My Name",
+        }
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                f"{BASE_URL}/users/site_admin/create_owner/", headers=header, json=body
+            )
+        assert rv.status_code == 405
+        with self.app.app_context():
+            assert get_number_users() == 0
+        # the setting has no effect while OIDC is disabled
+        with patch.dict(
+            self.app.config, {"OIDC_ENABLED": False, "OIDC_DISABLE_LOCAL_AUTH": True}
+        ):
+            rv = self.client.post(
+                f"{BASE_URL}/users/site_admin/create_owner/", headers=header, json=body
+            )
+        assert rv.status_code == 201
 
     def test_create_owner(self):
         self._delete_users()

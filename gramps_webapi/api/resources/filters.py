@@ -20,64 +20,197 @@
 
 """Gramps filter interface."""
 
+import gettext
 import inspect
 import json
+import os
+import re
 from collections import defaultdict
 from collections.abc import Callable
-from typing import Any
+from functools import lru_cache
+from typing import Any, NoReturn
 
 import gramps.gen.filters as filters
 from flask import Response, abort, current_app
+from gramps.gen.db import Database
 from gramps.gen.db.base import DbReadBase
+from gramps.gen.errors import FilterError
 from gramps.gen.filters import GenericFilter
 from gramps.gen.filters.rules import Rule
-from gramps.gen.lib import Media, Person
+from gramps.gen.lib.primaryobj import PrimaryObject
+from gramps.gen.proxy.proxybase import ProxyDbBase
+from gramps_object_query_language.evaluator import evaluate_where
+from gramps_object_query_language.query import (
+    CITATION,
+    EVENT,
+    FAMILY,
+    MEDIA,
+    NOTE,
+    PERSON,
+    PLACE,
+    REPOSITORY,
+    SOURCE,
+    ObjectTypeSpec,
+    Query,
+    QueryError,
+    compile_query,
+)
+from gramps_object_query_language.query_lang import (
+    QueryLangError,
+    compile_expr_for_spec,
+    where_list_to_ast,
+)
 from marshmallow import Schema
 from webargs import ValidationError, fields, validate
 
 from ...auth.const import PERM_EDIT_CUSTOM_FILTER
 from ...const import GRAMPS_NAMESPACES, TREE_MULTI
+from ...dbloader import register_plugins
 from ...types import Handle
+from ..access import RestrictedDb
 from ..blueprint import api_blueprint
-from ..util import abort_with_message
+from ..util import abort_with_message, get_locale_for_language
 from ..auth import require_permissions
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
+from .filter_param_types import (
+    get_label_text,
+    get_param_types,
+    translate_param_type,
+)
+from .object_query import UnknownBackendError, detect_dialect, detect_treeid
 from .schemas import (
     CustomFilterSchema as CustomFilterResponseSchema,
     NamespaceFiltersSchema,
 )
 
 
-class HasAssociationType(Rule):
+class GoqlRule(Rule):
+    """Base class for rules evaluated as a GOQL condition.
+
+    On an unrestricted DB-API database, the matching handles are computed with
+    a single SQL query in `prepare` and exposed as `selected_handles`, which
+    Gramps' filter optimizer uses to skip loading non-matching objects. On a
+    restricted database (which has no `dbapi`), a Gramps proxy, or a backend
+    we can't compile SQL for, each object is evaluated in Python against what
+    the database returns.
+    """
+
+    category = "General filters"
+    spec: ObjectTypeSpec
+
+    def get_where(self) -> Any:
+        """Return the GOQL condition of this rule."""
+        raise NotImplementedError
+
+    def prepare(self, db: Database, user) -> None:
+        self.where = self.get_where()
+        self.selected_handles: set[Handle] | None = None
+        dbapi = getattr(db, "dbapi", None)
+        # SQL would match private data of a restricted database
+        if isinstance(db, (ProxyDbBase, RestrictedDb)) or dbapi is None:
+            return
+        try:
+            dialect = detect_dialect(db)
+            treeid = detect_treeid(db)
+        except UnknownBackendError:
+            return
+        sql, params = compile_query(
+            self.spec,
+            # limit=None means "no LIMIT" and is supported at runtime, but the
+            # library annotates `limit: int` (as of 0.5.2)
+            Query(
+                select=["handle"], where=self.where, limit=None  # type: ignore[arg-type]
+            ),
+            dialect=dialect,
+            treeid=treeid,
+        )
+        dbapi.execute(sql, params)
+        self.selected_handles = {row[0] for row in dbapi.fetchall()}
+
+    def apply_to_one(self, db: DbReadBase, obj: PrimaryObject) -> bool:
+        if self.selected_handles is not None:
+            return obj.handle in self.selected_handles
+        return evaluate_where(db, obj, self.where, self.spec)
+
+
+class HasAssociationType(GoqlRule):
     """Rule that checks for a person with an association of a given type."""
 
     labels = ["Type:"]
     name = "People with association of type <type>"
     description = "Matches people with a certain association type"
-    category = "General filters"
+    spec = PERSON
 
-    def apply_to_one(self, db: DbReadBase, person: Person) -> bool:  # type: ignore
-        for person_ref in person.get_person_ref_list():
-            if person_ref.get_relation() == self.list[0]:
-                return True
-        return False
+    def get_where(self) -> Any:
+        return where_list_to_ast(
+            [
+                {
+                    "any": {
+                        "path": ["person_ref_list"],
+                        "where": [
+                            {
+                                "column": {"json_path": ["rel"]},
+                                "op": "eq",
+                                "value": self.list[0],
+                            }
+                        ],
+                    }
+                }
+            ],
+            self.spec,
+        )
 
 
-class IsReferencedByObjectType(Rule):
+class IsReferencedByObjectType(GoqlRule):
     """Rule that checks if a media object is referenced by a given object type."""
 
     labels = ["Type:"]
     name = "Media referenced by <type>"
     description = "Matches media objects referenced by a specific object type"
-    category = "General filters"
+    spec = MEDIA
 
-    def apply_to_one(self, db: DbReadBase, media: Media) -> bool:  # type: ignore
-        object_type = self.list[0]
-        for class_name, _ in db.find_backlink_handles(media.handle):
-            if class_name == object_type:
-                return True
-        return False
+    def get_where(self) -> Any:
+        return where_list_to_ast(
+            [
+                {
+                    "exists": {
+                        "relationship": "backlinks",
+                        "where": [
+                            {"column": "_class", "op": "eq", "value": self.list[0]}
+                        ],
+                    }
+                }
+            ],
+            self.spec,
+        )
+
+
+class MatchesQuery(GoqlRule):
+    """Rule that matches objects against a GOQL expression."""
+
+    labels = ["Expression:"]
+    description = (
+        "Matches objects for which the given Gramps Object Query Language "
+        "(GOQL) expression is true"
+    )
+
+    def get_where(self) -> Any:
+        # raises QueryLangError (a ValueError) for invalid expressions
+        return compile_expr_for_spec(self.spec, self.list[0])
+
+
+def _matches_query_rule(spec: ObjectTypeSpec, objects: str) -> type[Rule]:
+    """Return a MatchesQuery subclass for one namespace.
+
+    All subclasses share the class name, so clients use the rule name
+    `MatchesQuery` in every namespace, as with Gramps' own `HasTag` etc.
+    """
+    return type(
+        "MatchesQuery",
+        (MatchesQuery,),
+        {"spec": spec, "name": f"{objects} matching the <GOQL expression>"},
+    )
 
 
 MAX_FILTER_DEPTH = 5
@@ -95,9 +228,71 @@ _NAMESPACE_MODULES = {
 }
 
 _ADDITIONAL_RULES: dict[str, list[type[Rule]]] = {
-    "Person": [HasAssociationType],
-    "Media": [IsReferencedByObjectType],
+    "Person": [HasAssociationType, _matches_query_rule(PERSON, "People")],
+    "Family": [_matches_query_rule(FAMILY, "Families")],
+    "Event": [_matches_query_rule(EVENT, "Events")],
+    "Place": [_matches_query_rule(PLACE, "Places")],
+    "Citation": [_matches_query_rule(CITATION, "Citations")],
+    "Source": [_matches_query_rule(SOURCE, "Sources")],
+    "Repository": [_matches_query_rule(REPOSITORY, "Repositories")],
+    "Media": [IsReferencedByObjectType, _matches_query_rule(MEDIA, "Media")],
+    "Note": [_matches_query_rule(NOTE, "Notes")],
 }
+
+# Make our rules findable when reloading saved custom filters
+for _namespace, _rule_classes in _ADDITIONAL_RULES.items():
+    for _rule_class in _rule_classes:
+        setattr(_NAMESPACE_MODULES[_namespace], _rule_class.__name__, _rule_class)
+
+# Rules shipped by Gramps that fail on every object of their namespace
+_EXCLUDED_RULES: dict[str, set[str]] = {
+    "Repository": {"HasAttribute"},  # Repository has no attribute_list
+}
+
+# Errors raised by Gramps rules when evaluated with invalid values
+# (e.g. unparsable dates or integers, invalid regular expressions)
+_RULE_VALUE_ERRORS = (
+    FilterError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    KeyError,
+    re.error,
+)
+
+# Errors GOQL raises for an expression it can't compile or evaluate
+_GOQL_ERRORS = (QueryLangError, QueryError)
+
+# A location in a request, as marshmallow reports it: where the value came
+# from ("query", "json"), then the field, then the keys and list indexes
+# down to the value at fault
+RequestPath = tuple[str | int, ...]
+
+
+def _nest_messages(path: RequestPath, messages: Any) -> Any:
+    """Return `messages` nested under `path`, the shape marshmallow uses for
+    a schema error's `messages`: `{"query": {"rules": {"0": [detail]}}}`.
+    """
+    for key in reversed(path):
+        messages = {str(key): messages}
+    return messages
+
+
+def _abort_rule_error(message: str, path: RequestPath, error: Exception) -> NoReturn:
+    """Abort with a 422 whose `message` is short and whose `messages` holds
+    the error's own text at `path`. GOQL's messages can be long (an unknown
+    field lists every field that exists), so a client can show `message`
+    and offer `messages` as details. A GOQL error has `type`
+    "invalid_query", as on the `/query/` endpoints.
+    """
+    abort_with_message(
+        422,
+        message,
+        error_type="invalid_query" if isinstance(error, _GOQL_ERRORS) else None,
+        extra={"messages": _nest_messages(path, [str(error)])},
+    )
+
 
 _RULE_CLASS_CACHE: dict[str, dict[str, type[Rule]]] = {}
 
@@ -126,11 +321,14 @@ _NAMESPACE_BRIDGES: dict[tuple[str, str], Callable] = {
 def get_rule_map(namespace: str) -> dict[str, type[Rule]]:
     """Return a class-name → class mapping for all available rules in a namespace."""
     if namespace not in _RULE_CLASS_CACHE:
+        # addon rules are only in the rule modules once the plugins are
+        # registered, which may not have happened yet in this process
+        register_plugins()
         mod = _NAMESPACE_MODULES.get(namespace)
         if mod is None:
             _RULE_CLASS_CACHE[namespace] = {}
         else:
-            seen: set[str] = set()
+            seen: set[str] = set(_EXCLUDED_RULES.get(namespace, set()))
             result: dict[str, type[Rule]] = {}
             for _, cls in inspect.getmembers(mod, inspect.isclass):
                 if (
@@ -155,8 +353,61 @@ def get_rule_list(namespace: str) -> list[type[Rule]]:
     return list(get_rule_map(namespace).values())
 
 
+@lru_cache(maxsize=None)
+def _addon_translation(
+    localedir: str, languages: tuple[str, ...]
+) -> gettext.NullTranslations:
+    """Return the translations of an addon, or no-op translations."""
+    return gettext.translation(
+        "addon", localedir, languages=list(languages), fallback=True
+    )
+
+
+def get_addon_translation(
+    rule_class: type[Rule], languages: list[str]
+) -> gettext.NullTranslations | None:
+    """Return the translations of the addon defining a rule.
+
+    Addons keep their translations next to their code, in
+    locale/LANG/LC_MESSAGES/addon.mo (as GrampsLocale.get_addon_translator
+    assumes). Returns None for rules not defined by such an addon.
+    """
+    try:
+        filename = inspect.getfile(rule_class)
+    except TypeError:
+        return None
+    localedir = os.path.join(os.path.dirname(os.path.abspath(filename)), "locale")
+    if not os.path.isdir(localedir):
+        return None
+    return _addon_translation(localedir, tuple(languages))
+
+
 def get_filter_rules(args: dict[str, Any], namespace: str) -> list[dict[str, Any]]:
-    """Return a list of available filter rules for a namespace."""
+    """Return a list of available filter rules for a namespace.
+
+    Rule strings are English, since the server locale is. They are translated
+    into the requested locale with the translations of the addon defining the
+    rule, if any, and the Gramps translations. Strings neither translates
+    (those of our own rules) stay as they are.
+    """
+    locale = get_locale_for_language(args.get("locale"), default=True)
+    assert locale is not None
+
+    def translator(rule_class: type[Rule]) -> Callable[[str], str]:
+        addon_translation = get_addon_translation(rule_class, locale.language)
+
+        def translate(text: str) -> str:
+            # gettext("") returns the catalog header
+            if not text:
+                return text
+            if addon_translation is not None:
+                translated = addon_translation.gettext(text)
+                if translated != text:
+                    return translated
+            return locale.translation.gettext(text)
+
+        return translate
+
     rule_list = []
     for rule_class in get_rule_list(namespace):
         if (
@@ -165,13 +416,20 @@ def get_filter_rules(args: dict[str, Any], namespace: str) -> list[dict[str, Any
             and rule_class.__name__ not in args["rules"]
         ):
             continue
+        translate = translator(rule_class)
         rule_list.append(
             {
-                "category": rule_class.category,
-                "description": rule_class.description,
-                "labels": rule_class.labels,
-                "name": rule_class.name,
+                "category": translate(rule_class.category),
+                "description": translate(rule_class.description),
+                "labels": [
+                    translate(get_label_text(label)) for label in rule_class.labels
+                ],
+                "name": translate(rule_class.name),
                 "rule": rule_class.__name__,
+                "types": [
+                    translate_param_type(param_type, translate)
+                    for param_type in get_param_types(namespace, rule_class)
+                ],
             }
         )
     if "rules" in args and len(args["rules"]) != len(rule_list):
@@ -179,10 +437,13 @@ def get_filter_rules(args: dict[str, Any], namespace: str) -> list[dict[str, Any
     return rule_list
 
 
-def get_custom_filters(args: dict[str, Any], namespace: str) -> list[dict[str, Any]]:
+def get_custom_filters(
+    args: dict[str, Any], namespace: str, *, reload: bool = True
+) -> list[dict[str, Any]]:
     """Return a list of custom filters for a namespace."""
     filter_list = []
-    filters.reload_custom_filters()
+    if reload:
+        filters.reload_custom_filters()
     for filter_class in filters.CustomFilters.get_filters(namespace):
         if (
             "filters" in args
@@ -211,16 +472,76 @@ def get_custom_filters(args: dict[str, Any], namespace: str) -> list[dict[str, A
     return filter_list
 
 
-def _build_rule_instance(rule_parms: dict[str, Any], namespace: str) -> Rule:
-    """Instantiate a single rule from its parameter dict."""
-    rule_class = get_rule_map(namespace).get(rule_parms["name"])
+def _validate_rule_parms(
+    rule_parms: dict[str, Any], namespace: str, path: RequestPath = ()
+) -> tuple[type[Rule], list[str]]:
+    """Return the rule class and its values as strings, aborting on invalid input.
+
+    Gramps rules expect string values, one per label. The number of values is not
+    enforced, as existing clients rely on both directions. Like Gramps when loading
+    saved filters, extra values are ignored. Missing values are passed through:
+    some rules supply defaults (e.g. HasNote), the others fail during evaluation,
+    which returns 422.
+
+    A `MatchesQuery` expression is compiled here, so a bad one is a 422
+    before anything is evaluated or saved, with GOQL's text in `messages`
+    at `path` (the rule's location in the request).
+    """
+    name = rule_parms["name"]
+    rule_class = get_rule_map(namespace).get(name)
     if rule_class is None:
         abort(404)
     assert rule_class is not None
-    return rule_class(
-        rule_parms.get("values", []),
-        use_regex=rule_parms.get("regex", False),
-    )
+    values = rule_parms.get("values", [])
+    str_values = []
+    for value in values:
+        if isinstance(value, bool):
+            str_values.append("1" if value else "0")
+        elif isinstance(value, (str, int, float)):
+            str_values.append(str(value))
+        else:
+            abort_with_message(
+                422, f"Rule {name} values must be strings, numbers or booleans"
+            )
+    str_values = str_values[: len(rule_class.labels)]
+    if issubclass(rule_class, MatchesQuery) and str_values:
+        try:
+            compile_expr_for_spec(rule_class.spec, str_values[0])
+        except _GOQL_ERRORS as error:
+            _abort_rule_error(f"Invalid {name} expression", path + ("values", 0), error)
+    return rule_class, str_values
+
+
+def _validate_filter_parms(
+    filter_parms: dict[str, Any], namespace: str, path: RequestPath, depth: int = 0
+) -> None:
+    """Validate a (possibly nested) filter spec, found at `path` in the
+    request, before evaluating it.
+    """
+    if depth >= MAX_FILTER_DEPTH:
+        abort_with_message(400, "Filter nesting depth exceeded")
+    for index, item in enumerate(filter_parms["rules"]):
+        item_path = path + ("rules", index)
+        if "name" in item:
+            _validate_rule_parms(item, namespace, item_path)
+            continue
+        sub_namespace = item.get("namespace", namespace)
+        if (
+            sub_namespace != namespace
+            and (namespace, sub_namespace) not in _NAMESPACE_BRIDGES
+        ):
+            abort_with_message(
+                400, f"Unsupported namespace bridge: {namespace} → {sub_namespace}"
+            )
+        _validate_filter_parms(item, sub_namespace, item_path, depth + 1)
+
+
+def _build_rule_instance(
+    rule_parms: dict[str, Any], namespace: str, path: RequestPath = ()
+) -> Rule:
+    """Instantiate a single rule from its parameter dict, found at `path`."""
+    rule_class, values = _validate_rule_parms(rule_parms, namespace, path)
+    return rule_class(values, use_regex=rule_parms.get("regex", False))
 
 
 def _apply_filter_parms(
@@ -228,9 +549,12 @@ def _apply_filter_parms(
     db_handle: DbReadBase,
     namespace: str,
     handles: list[Handle],
+    path: RequestPath,
     depth: int = 0,
 ) -> list[Handle]:
-    """Recursively evaluate a filter spec and return matching handles."""
+    """Recursively evaluate a filter spec, found at `path` in the request,
+    and return matching handles.
+    """
     if depth >= MAX_FILTER_DEPTH:
         abort_with_message(400, "Filter nesting depth exceeded")
 
@@ -239,11 +563,17 @@ def _apply_filter_parms(
     handle_set = set(handles)
     result_sets = []
 
-    for item in filter_parms["rules"]:
+    for index, item in enumerate(filter_parms["rules"]):
+        item_path = path + ("rules", index)
         if "name" in item:
             single = filters.GenericFilterFactory(namespace)()
-            single.add_rule(_build_rule_instance(item, namespace))
-            result_sets.append(set(single.apply(db_handle, id_list=handles)))
+            single.add_rule(_build_rule_instance(item, namespace, item_path))
+            try:
+                result_sets.append(set(single.apply(db_handle, id_list=handles)))
+            except _RULE_VALUE_ERRORS as exc:
+                _abort_rule_error(
+                    f"Rule {item['name']} could not be evaluated", item_path, exc
+                )
         elif item.get("namespace", namespace) != namespace:
             sub_namespace = item["namespace"]
             bridge = _NAMESPACE_BRIDGES.get((namespace, sub_namespace))
@@ -262,7 +592,12 @@ def _apply_filter_parms(
                     sub_to_parents[sub_handle].append(handle)
             matching_sub = set(
                 _apply_filter_parms(
-                    item, db_handle, sub_namespace, list(sub_to_parents), depth + 1
+                    item,
+                    db_handle,
+                    sub_namespace,
+                    list(sub_to_parents),
+                    item_path,
+                    depth + 1,
                 )
             )
             matched: set[Handle] = set()
@@ -271,7 +606,11 @@ def _apply_filter_parms(
             result_sets.append(matched)
         else:
             result_sets.append(
-                set(_apply_filter_parms(item, db_handle, namespace, handles, depth + 1))
+                set(
+                    _apply_filter_parms(
+                        item, db_handle, namespace, handles, item_path, depth + 1
+                    )
+                )
             )
 
     if not result_sets:
@@ -300,8 +639,10 @@ def build_filter(filter_parms: dict[str, Any], namespace: str) -> GenericFilter:
         filter_object.set_logical_op(filter_parms["function"])
     if "invert" in filter_parms:
         filter_object.set_invert(filter_parms["invert"])
-    for rule_parms in filter_parms["rules"]:
-        filter_object.add_rule(_build_rule_instance(rule_parms, namespace))
+    for index, rule_parms in enumerate(filter_parms["rules"]):
+        filter_object.add_rule(
+            _build_rule_instance(rule_parms, namespace, ("json", "rules", index))
+        )
     return filter_object
 
 
@@ -310,27 +651,47 @@ def apply_filter(
     args: dict[str, Any],
     namespace: str,
     handles: list[Handle] | None = None,
+    param_prefix: str = "",
 ) -> list[Handle]:
-    """Apply an existing or dynamically defined filter."""
+    """Apply an existing or dynamically defined filter.
+
+    `args` holds `filter` (a saved filter's name) or `rules` (a filter as
+    JSON), as the query parameters `<param_prefix>filter` and
+    `<param_prefix>rules`; an error's `messages` names the parameter the
+    client sent.
+    """
     filters.reload_custom_filters()
     if args.get("filter"):
         for filter_class in filters.CustomFilters.get_filters(namespace):
             if args["filter"] == filter_class.get_name():
-                return filter_class.apply(db_handle, id_list=handles)
+                try:
+                    return filter_class.apply(db_handle, id_list=handles)
+                except _RULE_VALUE_ERRORS as exc:
+                    _abort_rule_error(
+                        f"Filter {args['filter']} could not be evaluated",
+                        ("query", f"{param_prefix}filter"),
+                        exc,
+                    )
         abort(404)
 
+    rules_path: RequestPath = ("query", f"{param_prefix}rules")
     try:
         filter_parms = FilterSchema().load(json.loads(args["rules"]))
     except json.JSONDecodeError:
         abort_with_message(400, "Error decoding JSON")
-    except ValidationError:
-        abort_with_message(422, "Filter does not adhere to schema")
+    except ValidationError as error:
+        abort_with_message(
+            422,
+            "Filter does not adhere to schema",
+            extra={"messages": _nest_messages(rules_path, error.messages)},
+        )
+    _validate_filter_parms(filter_parms, namespace, rules_path)
 
     if handles is None:
         query_method = db_handle.method("get_%s_handles", namespace)
         assert query_method is not None, f"No handle query for namespace '{namespace}'"
         handles = list(query_method())
-    return _apply_filter_parms(filter_parms, db_handle, namespace, handles)
+    return _apply_filter_parms(filter_parms, db_handle, namespace, handles, rules_path)
 
 
 class RuleSchema(Schema):
@@ -423,11 +784,28 @@ class CustomFilterCreateSchema(FilterSchema):
     )
 
 
+_LOCALE_DESCRIPTION = (
+    "Language code of the locale to use for the names, descriptions, "
+    "categories, labels and option labels of rules. Unknown or omitted codes "
+    "fall back to English."
+)
+
+
+class FiltersAllQueryArgs(Schema):
+    """Query arguments for GET /filters/."""
+
+    locale = fields.Str(
+        load_default=None,
+        validate=validate.Length(min=1, max=5),
+        metadata={"description": _LOCALE_DESCRIPTION},
+    )
+
+
 class FiltersResources(ProtectedResource, GrampsJSONEncoder):
     """Filters resources."""
 
     @api_blueprint.response(200, NamespaceFiltersSchema())
-    @api_blueprint.arguments(Schema(), location="query")
+    @api_blueprint.arguments(FiltersAllQueryArgs, location="query")
     def get(self, args: dict[str, Any]) -> Response:
         """Get available custom filters and rules."""
         results = {}
@@ -450,6 +828,11 @@ class FiltersQueryArgs(Schema):
     rules = fields.DelimitedList(
         fields.Str(validate=validate.Length(min=1)),
         metadata={"description": "Comma-delimited list of rule class names to return."},
+    )
+    locale = fields.Str(
+        load_default=None,
+        validate=validate.Length(min=1, max=5),
+        metadata={"description": _LOCALE_DESCRIPTION},
     )
 
 

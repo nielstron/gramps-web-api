@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from flask import current_app
 
-from .indexer import SearchIndexer, SearchIndexerBase, SemanticSearchIndexer
+from .indexer import SearchIndexer
 
 
 def _get_search_index_db_url() -> str:
@@ -57,25 +57,3 @@ def get_search_indexer(tree: str) -> SearchIndexer:
     """Get the search indexer for the tree."""
     db_url = _get_search_index_db_url()
     return SearchIndexer(db_url=db_url, tree=tree)
-
-
-def get_semantic_search_indexer(
-    tree: str, skip_model_check: bool = False
-) -> SemanticSearchIndexer:
-    """Get the semantic search indexer for the tree.
-
-    Raises ValueError if the stored model name doesn't match the configured
-    model, unless ``skip_model_check=True`` (used when doing a full reindex
-    which will rebuild the index from scratch).
-    """
-    db_url = _get_search_index_db_url()
-    from .embeddings import get_embedding_function
-
-    embedding_function, model_name = get_embedding_function()
-    return SemanticSearchIndexer(
-        db_url=db_url,
-        tree=tree,
-        embedding_function=embedding_function,
-        model_name=model_name,
-        skip_model_check=skip_model_check,
-    )

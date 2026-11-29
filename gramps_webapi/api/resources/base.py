@@ -22,8 +22,6 @@
 import logging
 from typing import TypeVar
 
-import gramps_ql as gql
-import object_ql as oql
 from flask import abort, request
 from flask_jwt_extended import get_jwt_identity
 from gramps.gen.const import GRAMPS_LOCALE as glocale
@@ -33,7 +31,6 @@ from gramps.gen.errors import HandleError
 from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.utils.grampslocale import GrampsLocale
 from marshmallow import Schema
-from pyparsing.exceptions import ParseBaseException
 from webargs import fields, validate
 
 from gramps_webapi.types import ResponseReturnValue
@@ -43,7 +40,11 @@ from ...const import GRAMPS_OBJECT_PLURAL, NAME_FORMAT_REGEXP
 from ..auth import require_permissions
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
-from ..tasks import run_task, update_search_indices_from_transaction
+from ..tasks import (
+    run_task,
+    update_media_usage_task,
+    update_search_indices_from_transaction,
+)
 from ..util import (
     check_quota_people,
     get_db_handle,
@@ -57,7 +58,8 @@ from .delete import delete_object, remove_deleted_from_search_indices
 from .emit import GrampsJSONEncoder
 from .filters import apply_filter
 from .match import match_dates
-from .sort import sort_objects
+from .schemas import DateFormatQueryArgs
+from .sort import page_handles_in_sql, sort_handles_by_raw_data, sort_objects
 from .util import (
     abort_with_message,
     add_object,
@@ -196,7 +198,7 @@ class GrampsObjectResourceHelper(GrampsJSONEncoder):
         return query_method(handle)
 
 
-class GrampsObjectQueryArgs(Schema):
+class GrampsObjectQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /object/<handle>."""
 
     backlinks = fields.Boolean(
@@ -357,11 +359,19 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
             obj = self.get_object_from_handle(handle)
         except HandleError:
             abort(404)
-        locale = get_locale_for_language(args["locale"], default=True)
+        if obj is None:
+            # the private proxy returns None for private objects
+            abort(404)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
+        is_plain = not (set(request.args) - {"jwt"})
+        etag = hash_object(obj) if is_plain else None
         return self.response(
             200,
             self.full_object(obj, args, locale=locale),
             args,
+            etag=etag,
         )
 
     def delete(self, handle: str) -> ResponseReturnValue:
@@ -374,11 +384,13 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
         trans_dict = delete_object(
             self.db_handle_writable, handle, self.gramps_class_name
         )
+        tree = get_tree_from_jwt_or_fail()
         # update usage
         if self.gramps_class_name == "Person":
             update_usage_people()
+        elif self.gramps_class_name == "Media":
+            run_task(update_media_usage_task, tree=tree, user_id=get_jwt_identity())
         # update search indices
-        tree = get_tree_from_jwt_or_fail()
         trans_dict_to_reindex = remove_deleted_from_search_indices(tree, trans_dict)
         if trans_dict_to_reindex:
             update_search_indices_after_commit(
@@ -420,7 +432,7 @@ class GrampsObjectResource(GrampsObjectResourceHelper, Resource):
         return self.response(200, trans_dict, total_items=len(trans_dict))
 
 
-class GrampsObjectsQueryArgs(Schema):
+class GrampsObjectsQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /objects/."""
 
     backlinks = fields.Boolean(
@@ -483,22 +495,6 @@ class GrampsObjectsQueryArgs(Schema):
     format_options = fields.Str(
         validate=validate.Length(min=1),
         metadata={"description": "Options for media format processing."},
-    )
-    gql = fields.Str(
-        validate=validate.Length(min=1),
-        metadata={
-            "description": (
-                "A Gramps QL (GQL) query string used to filter the objects "
-                "(e.g. 'media_list.length >= 10'). Full syntax reference: "
-                "https://github.com/DavidMStraub/gramps-ql/blob/main/README.md"
-            )
-        },
-    )
-    oql = fields.Str(
-        validate=validate.Length(min=1),
-        metadata={
-            "description": "An Object QL query string used to filter the objects."
-        },
     )
     gramps_id = fields.Str(
         validate=validate.Length(min=1),
@@ -627,7 +623,9 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
     @request_cache_decorator
     def get(self, args: dict) -> ResponseReturnValue:
         """Get all objects."""
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         if "gramps_id" in args:
             obj = self.get_object_from_gramps_id(args["gramps_id"])
             if obj is None:
@@ -649,53 +647,87 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
                     pass
             return self.response(200, objects, args, total_items=len(objects))
 
-        # load all objects to memory
-        objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
-        iter_objects_method = self.db_handle.method("iter_%s", objects_name)
-        assert iter_objects_method is not None  # type checker
-        objects = list(iter_objects_method())
-
-        # for all objects except events, repos, and notes, Gramps supports
-        # a database-backed default sort order. Use that if no sort order
-        # requested.
         query_method = self.db_handle.method("get_%s_handles", self.gramps_class_name)
         assert query_method is not None  # type checker
-        if self.gramps_class_name in ["Event", "Repository", "Note"]:
-            handles = query_method()
-        else:
-            handles = query_method(sort_handles=True, locale=locale)
-        handle_index = {handle: index for index, handle in enumerate(handles)}
-        # sort objects by the sorted handle order
-        objects = sorted(
-            objects, key=lambda obj: handle_index.get(obj.handle, len(handles) + 1)
+        # not Gramps' database-backed sort order, which sorts by values that
+        # may be hidden, e.g. private names
+        sort = args.get(
+            "sort", ["name"] if self.gramps_class_name == "Tag" else ["gramps_id"]
         )
 
-        if "filter" in args or "rules" in args:
-            handles = [obj.handle for obj in objects]
-            handles = apply_filter(
-                self.db_handle, args, self.gramps_class_name, handles
+        # if a single page is requested and no filtering is needed, try to sort
+        # the handles without loading all objects to memory
+        if args["page"] > 0 and not (
+            "filter" in args
+            or "rules" in args
+            or args["dates"]
+            or (self.gramps_class_name == "Media" and args.get("filemissing"))
+        ):
+            offset = (args["page"] - 1) * args["pagesize"]
+            # sort and page in SQL if possible
+            page = page_handles_in_sql(
+                self.db_handle,
+                self.gramps_class_name,
+                sort,
+                offset,
+                args["pagesize"],
+                locale=locale,
             )
-            objects = [obj for obj in objects if obj.handle in set(handles)]
+            if page is None:
+                sorted_handles = sort_handles_by_raw_data(
+                    self.db_handle,
+                    self.gramps_class_name,
+                    query_method(),
+                    sort,
+                    locale=locale,
+                    try_sql=False,
+                )
+                if sorted_handles is not None:
+                    page = (
+                        sorted_handles[offset : offset + args["pagesize"]],
+                        len(sorted_handles),
+                    )
+            if page is not None:
+                page_handles, total_items = page
+                objects = []
+                for handle in page_handles:
+                    try:
+                        obj = self.get_object_from_handle(handle)
+                    except HandleError:
+                        # object was deleted after the handles were fetched
+                        continue
+                    if obj is None:
+                        # object is no longer included by a proxy database
+                        continue
+                    objects.append(self.full_object(obj, args, locale=locale))
+                return self.response(200, objects, args, total_items=total_items)
 
-        if "gql" in args:
-            try:
-                objects = [
-                    obj
-                    for obj in objects
-                    if gql.match(query=args["gql"], obj=obj, db=self.db_handle)
-                ]
-            except (ParseBaseException, ValueError, TypeError) as e:
-                abort_with_message(422, str(e))
-
-        if "oql" in args:
-            try:
-                objects = [
-                    obj
-                    for obj in objects
-                    if oql.match(query=args["oql"], obj=obj, db=self.db_handle)
-                ]
-            except (ParseBaseException, ValueError, TypeError) as e:
-                abort_with_message(422, str(e))
+        # ordered by handle, so ties are broken like in sort_handles_by_raw_data
+        if "filter" in args or "rules" in args:
+            # filter the handles before loading objects, so that only the
+            # matching objects are loaded (rules evaluated in SQL, like
+            # MatchesQuery, load no other object at all)
+            handles = sorted(query_method())
+            matching = set(
+                apply_filter(self.db_handle, args, self.gramps_class_name, handles)
+            )
+            objects = []
+            for handle in handles:
+                if handle not in matching:
+                    continue
+                try:
+                    obj = self.get_object_from_handle(handle)
+                except HandleError:
+                    # object was deleted after the handles were fetched
+                    continue
+                if obj is not None:
+                    objects.append(obj)
+        else:
+            # load all objects to memory
+            objects_name = GRAMPS_OBJECT_PLURAL[self.gramps_class_name]
+            iter_objects_method = self.db_handle.method("iter_%s", objects_name)
+            assert iter_objects_method is not None  # type checker
+            objects = sorted(iter_objects_method(), key=lambda obj: obj.handle)
 
         if self.gramps_class_name == "Media" and args.get("filemissing"):
             objects = filter_missing_files(objects)
@@ -703,8 +735,7 @@ class GrampsObjectsResource(GrampsObjectResourceHelper, Resource):
         if args["dates"]:
             objects = self.match_dates(objects, args["dates"])
 
-        if "sort" in args:
-            objects = self.sort_objects(objects, args["sort"], locale=locale)
+        objects = self.sort_objects(objects, sort, locale=locale)
 
         total_items = len(objects)
 

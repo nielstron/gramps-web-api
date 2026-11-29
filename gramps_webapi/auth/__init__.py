@@ -30,21 +30,27 @@ import sqlalchemy as sa
 from flask import current_app
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy.exc import IntegrityError, StatementError
-from sqlalchemy.orm import mapped_column
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql.functions import coalesce
 
 from ..const import DB_CONFIG_ALLOWED_KEYS
 from .const import (
+    ACCESS_TOKEN_LABEL_MAX_LENGTH,
+    ACCESS_TOKEN_MAX_PER_SCOPE,
     ACCESS_TOKEN_SCOPES,
+    ACCESS_TOKEN_SCOPES_MULTIPLE,
     PERM_USE_CHAT,
     PERMISSIONS,
     ROLE_ADMIN,
     ROLE_OWNER,
+    ROLE_UNCONFIRMED,
 )
 from .passwords import hash_password, verify_password
 from .sql_guid import GUID
 
 user_db = SQLAlchemy()
+
+MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20
 
 
 def add_user(
@@ -137,6 +143,20 @@ def get_name(guid: str) -> str:
     return user_name
 
 
+def get_name_and_token_version(guid: str) -> tuple[str, int]:
+    """Get the username and refresh token version of an existing user by GUID."""
+    try:
+        query = user_db.session.query(  # pylint: disable=no-member
+            User.name, User.token_version
+        )
+        row = query.filter_by(id=guid).one_or_none()
+    except StatementError as exc:
+        raise ValueError(f"User ID {guid} not found") from exc
+    if row is None:
+        raise ValueError(f"User ID {guid} not found")
+    return row.name, row.token_version or 0
+
+
 def get_tree(guid: str) -> Optional[str]:
     """Get the tree of an existing user by GUID."""
     try:
@@ -168,8 +188,20 @@ def set_user_settings(guid: str, settings: Dict[str, Any]) -> None:
     user_db.session.commit()  # pylint: disable=no-member
 
 
+def get_role(guid: str) -> int:
+    """Get the role of an existing user by GUID."""
+    try:
+        query = user_db.session.query(User.role)  # pylint: disable=no-member
+        role = query.filter_by(id=guid).scalar()
+    except StatementError as exc:
+        raise ValueError(f"User ID {guid} not found") from exc
+    if role is None:
+        raise ValueError(f"User ID {guid} not found")
+    return role
+
+
 def delete_user(name: str) -> None:
-    """Delete an existing user and their associated OIDC accounts."""
+    """Delete a user and their OIDC accounts, push subscriptions and API keys."""
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=name).scalar()
     if user is None:
@@ -178,6 +210,12 @@ def delete_user(name: str) -> None:
     # Manually delete associated OIDC accounts first.
     # This is needed because SQLite does not enforce foreign key constraints by default.
     user_db.session.query(OIDCAccount).filter_by(
+        user_id=user.id
+    ).delete()  # pylint: disable=no-member
+    user_db.session.query(PushSubscription).filter_by(
+        user_id=user.id
+    ).delete()  # pylint: disable=no-member
+    user_db.session.query(ApiKey).filter_by(
         user_id=user.id
     ).delete()  # pylint: disable=no-member
 
@@ -201,11 +239,16 @@ def modify_user(
         user.name = name_new
     if password is not None:
         user.pwhash = hash_password(password)
+        # a new password ends every existing session
+        user.token_version = (user.token_version or 0) + 1
     if fullname is not None:
         user.fullname = fullname
     if email is not None:
         user.email = email
     if role is not None:
+        if role < 0 <= (user.role or 0):
+            # disabling an account ends every existing session
+            user.token_version = (user.token_version or 0) + 1
         user.role = role
     if tree is not None:
         user.tree = tree
@@ -248,6 +291,28 @@ def authorized(username: str, password: str) -> bool:
     return resolve_login_name(username, password) is not None
 
 
+# Auth statuses returned by `get_auth_status`. Only revealed to the caller
+# once the password has been verified, so a wrong-password guess never
+# discloses whether an account exists or is unconfirmed/disabled.
+AUTH_STATUS_OK = "ok"
+AUTH_STATUS_INVALID_CREDENTIALS = "invalid_credentials"
+AUTH_STATUS_ACCOUNT_UNCONFIRMED = "account_unconfirmed"
+AUTH_STATUS_ACCOUNT_DISABLED = "account_disabled"
+
+
+def get_auth_status(username: str, password: str) -> str:
+    """Return the authentication status for a username/password pair."""
+    query = user_db.session.query(User)  # pylint: disable=no-member
+    user = query.filter_by(name=username).scalar()
+    if user is None or not verify_password(password=password, salt_hash=user.pwhash):
+        return AUTH_STATUS_INVALID_CREDENTIALS
+    if user.role == ROLE_UNCONFIRMED:
+        return AUTH_STATUS_ACCOUNT_UNCONFIRMED
+    if user.role < 0:
+        return AUTH_STATUS_ACCOUNT_DISABLED
+    return AUTH_STATUS_OK
+
+
 def get_pwhash(username: str) -> str:
     """Return the current hashed password."""
     query = user_db.session.query(User)  # pylint: disable=no-member
@@ -279,13 +344,15 @@ def _get_user_detail(
     return details
 
 
-def get_user_details(username: str) -> Optional[Dict[str, Any]]:
+def get_user_details(
+    username: str, include_guid: bool = False
+) -> Optional[Dict[str, Any]]:
     """Return details about a user."""
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None:
         return None
-    return _get_user_detail(user)
+    return _get_user_detail(user, include_guid=include_guid)
 
 
 def normalize_access_token_scope(scope: str) -> str:
@@ -296,14 +363,30 @@ def normalize_access_token_scope(scope: str) -> str:
     return normalized_scope
 
 
-def _hash_access_token(token: str) -> str:
-    """Return deterministic SHA-256 hash for a persistent access token."""
-    return sha256(token.encode("utf-8")).hexdigest()
+def _normalize_single_token_scope(scope: str) -> str:
+    """Normalize a scope that has a single token per user, or raise."""
+    scope = normalize_access_token_scope(scope)
+    if scope in ACCESS_TOKEN_SCOPES_MULTIPLE:
+        raise ValueError("Access token scope allows several tokens per user")
+    return scope
+
+
+def _normalize_multiple_token_scope(scope: str) -> str:
+    """Normalize a scope that allows several tokens per user, or raise."""
+    scope = normalize_access_token_scope(scope)
+    if scope not in ACCESS_TOKEN_SCOPES_MULTIPLE:
+        raise ValueError("Access token scope allows a single token per user")
+    return scope
+
+
+def _hash_string(value: str) -> str:
+    """Return the deterministic SHA-256 hash of a UTF-8 string."""
+    return sha256(value.encode("utf-8")).hexdigest()
 
 
 def has_user_access_token(username: str, scope: str) -> bool:
     """Return whether an active persistent access token exists for user+scope."""
-    scope = normalize_access_token_scope(scope)
+    scope = _normalize_single_token_scope(scope)
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None:
@@ -320,7 +403,7 @@ def has_user_access_token(username: str, scope: str) -> bool:
 
 def rotate_user_access_token(username: str, scope: str) -> str:
     """Generate and persist a new token value for user+scope."""
-    scope = normalize_access_token_scope(scope)
+    scope = _normalize_single_token_scope(scope)
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None:
@@ -329,7 +412,7 @@ def rotate_user_access_token(username: str, scope: str) -> str:
     access_token = query.filter_by(user_id=user.id, scope=scope).scalar()
     for _ in range(5):
         token = secrets.token_urlsafe(32)
-        token_hash = _hash_access_token(token)
+        token_hash = _hash_string(token)
         if access_token is None:
             access_token = AccessToken(user_id=user.id, scope=scope)
             user_db.session.add(access_token)  # pylint: disable=no-member
@@ -348,7 +431,7 @@ def rotate_user_access_token(username: str, scope: str) -> str:
 
 def revoke_user_access_token(username: str, scope: str) -> None:
     """Revoke token value for user+scope."""
-    scope = normalize_access_token_scope(scope)
+    scope = _normalize_single_token_scope(scope)
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=username).scalar()
     if user is None:
@@ -363,12 +446,104 @@ def revoke_user_access_token(username: str, scope: str) -> None:
     user_db.session.commit()  # pylint: disable=no-member
 
 
+class AccessTokenConflictError(ValueError):
+    """Raised when a token can't be created due to the user's existing tokens."""
+
+
+def list_user_access_tokens(username: str, scope: str) -> list["AccessToken"]:
+    """Return a user's tokens for a scope with several tokens, oldest first."""
+    scope = _normalize_multiple_token_scope(scope)
+    query = user_db.session.query(User)  # pylint: disable=no-member
+    user = query.filter_by(name=username).scalar()
+    if user is None:
+        raise ValueError("User does not exist")
+    query = user_db.session.query(AccessToken)  # pylint: disable=no-member
+    return (
+        query.filter(
+            AccessToken.user_id == user.id,
+            AccessToken.scope == scope,
+            AccessToken.token_hash.isnot(None),
+        )
+        .order_by(AccessToken.id)
+        .all()
+    )
+
+
+def create_user_access_token(
+    username: str, scope: str, label: str
+) -> tuple["AccessToken", str]:
+    """Create a labelled token for a scope with several tokens per user.
+
+    Return the new row and the token value, which is not stored and can't be
+    retrieved later. Raise ``AccessTokenConflictError`` if the user already
+    has a token with that label, or the maximum number of tokens.
+    """
+    scope = _normalize_multiple_token_scope(scope)
+    if not label:
+        raise ValueError("Access token label must not be empty")
+    existing = list_user_access_tokens(username, scope)
+    if any(other.label == label for other in existing):
+        raise AccessTokenConflictError("An access token with this label exists")
+    # Best effort: concurrent requests can exceed the limit slightly. It only
+    # keeps the table from growing without bound, so this isn't worth a lock.
+    if len(existing) >= ACCESS_TOKEN_MAX_PER_SCOPE:
+        raise AccessTokenConflictError("Maximum number of access tokens reached")
+    user_id = get_guid(username)
+    for _ in range(5):
+        token = secrets.token_urlsafe(32)
+        access_token = AccessToken(
+            user_id=user_id,
+            scope=scope,
+            label=label,
+            token_hash=_hash_string(token),
+        )
+        user_db.session.add(access_token)  # pylint: disable=no-member
+        try:
+            user_db.session.commit()  # pylint: disable=no-member
+            return access_token, token
+        except IntegrityError:
+            user_db.session.rollback()  # pylint: disable=no-member
+            # Retry if the token collided, but not if a concurrent request
+            # created a token with the same label.
+            if any(
+                other.label == label
+                for other in list_user_access_tokens(username, scope)
+            ):
+                raise AccessTokenConflictError(
+                    "An access token with this label exists"
+                ) from None
+    raise ValueError("Could not generate a unique access token")
+
+
+def delete_user_access_token(username: str, scope: str, token_id: int) -> bool:
+    """Delete a token of a scope with several tokens per user.
+
+    Return whether the user had a token with that ID in that scope.
+    """
+    scope = _normalize_multiple_token_scope(scope)
+    user_id = get_guid(username)
+    query = user_db.session.query(AccessToken)  # pylint: disable=no-member
+    deleted = query.filter_by(id=token_id, user_id=user_id, scope=scope).delete()
+    user_db.session.commit()  # pylint: disable=no-member
+    return deleted > 0
+
+
+def mark_access_token_used(token: str, scope: str) -> None:
+    """Record that a persistent access token was just used."""
+    scope = normalize_access_token_scope(scope)
+    query = user_db.session.query(AccessToken)  # pylint: disable=no-member
+    query.filter_by(token_hash=_hash_string(token), scope=scope).update(
+        {AccessToken.last_used_at: datetime.utcnow()}
+    )
+    user_db.session.commit()  # pylint: disable=no-member
+
+
 def get_user_from_access_token(token: str, scope: str) -> Optional["User"]:
     """Return user matching persistent access token value and scope."""
     if not token:
         return None
     scope = normalize_access_token_scope(scope)
-    token_hash = _hash_access_token(token)
+    token_hash = _hash_string(token)
     query = user_db.session.query(User)  # pylint: disable=no-member
     return (
         query.join(AccessToken, AccessToken.user_id == User.id)
@@ -484,6 +659,72 @@ def revoke_user_api_key(username: str, api_key_id: str) -> bool:
     return True
 
 
+def upsert_user_push_subscription(
+    user_id: Union[str, uuid.UUID],
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+) -> None:
+    """Create or update a Web Push subscription for a user.
+
+    Push endpoints identify browser subscriptions globally. If a browser is
+    reused by another account, ownership is transferred to the current user so
+    the previous account cannot continue sending notifications to that device.
+    """
+    user_id = uuid.UUID(str(user_id))
+    endpoint_hash = _hash_string(endpoint)
+    for attempt in range(2):
+        query = user_db.session.query(PushSubscription)  # pylint: disable=no-member
+        subscription = query.filter_by(endpoint_hash=endpoint_hash).scalar()
+        if subscription is None or subscription.user_id != user_id:
+            count = query.filter_by(user_id=user_id).count()
+            if count >= MAX_PUSH_SUBSCRIPTIONS_PER_USER:
+                oldest = (
+                    query.filter_by(user_id=user_id)
+                    .order_by(PushSubscription.id.asc())
+                    .first()
+                )
+                if oldest is not None:
+                    user_db.session.delete(oldest)  # pylint: disable=no-member
+        if subscription is None:
+            subscription = PushSubscription(
+                user_id=user_id,
+                endpoint=endpoint,
+                endpoint_hash=endpoint_hash,
+            )
+            user_db.session.add(subscription)  # pylint: disable=no-member
+
+        subscription.user_id = user_id
+        subscription.endpoint = endpoint
+        subscription.p256dh = p256dh
+        subscription.auth = auth
+        try:
+            user_db.session.commit()  # pylint: disable=no-member
+            return
+        except IntegrityError:
+            user_db.session.rollback()  # pylint: disable=no-member
+            if attempt == 1:
+                raise
+
+
+def delete_user_push_subscription(
+    user_id: Union[str, uuid.UUID], endpoint: str
+) -> bool:
+    """Delete a user's Web Push subscription by endpoint."""
+    user_id = uuid.UUID(str(user_id))
+    endpoint_hash = _hash_string(endpoint)
+    subscription = (
+        user_db.session.query(PushSubscription)  # pylint: disable=no-member
+        .filter_by(user_id=user_id, endpoint_hash=endpoint_hash)
+        .scalar()
+    )
+    if subscription is None:
+        return False
+    user_db.session.delete(subscription)  # pylint: disable=no-member
+    user_db.session.commit()  # pylint: disable=no-member
+    return True
+
+
 def get_api_key_auth_context(api_key_id: str, jti: str) -> Optional[Dict[str, Any]]:
     """Return current user context if an API-key claim is still valid."""
     now = datetime.utcnow()
@@ -533,6 +774,56 @@ def get_all_user_details(
     If include_treeless is True, include also users with empty tree ID.
     If include_oidc_accounts is True, include OIDC provider information.
     """
+    users = _get_users_query(
+        tree=tree, all_trees=all_trees, include_treeless=include_treeless
+    ).all()
+    return [
+        _get_user_detail(
+            user, include_guid=include_guid, include_oidc_accounts=include_oidc_accounts
+        )
+        for user in users
+    ]
+
+
+def get_user_details_page(
+    tree: str | None,
+    all_trees: bool = False,
+    include_treeless: bool = False,
+    user_id: uuid.UUID | None = None,
+    roles: Sequence[int] | None = None,
+    page: int | None = None,
+    pagesize: int = 20,
+    include_guid: bool = False,
+    include_oidc_accounts: bool = False,
+) -> tuple[List[Dict[str, Any]], int]:
+    """Return details about the matching users, sorted by name, and their count.
+
+    The tree scope arguments work as in get_all_user_details(). The users can
+    additionally be filtered by ID and by role. If page is given, only that
+    page of the result is returned; the count is always the total count.
+    """
+    query = _get_users_query(
+        tree=tree, all_trees=all_trees, include_treeless=include_treeless
+    )
+    if user_id is not None:
+        query = query.filter(User.id == user_id)
+    if roles is not None:
+        query = query.filter(User.role.in_(roles))
+    total_count = query.count()
+    query = query.order_by(User.name)
+    if page is not None:
+        query = query.offset((page - 1) * pagesize).limit(pagesize)
+    details = [
+        _get_user_detail(
+            user, include_guid=include_guid, include_oidc_accounts=include_oidc_accounts
+        )
+        for user in query.all()
+    ]
+    return details, total_count
+
+
+def _get_users_query(tree: str | None, all_trees: bool, include_treeless: bool):
+    """Return a query for the users in scope, see get_all_user_details()."""
     query = user_db.session.query(User)  # pylint: disable=no-member
     if not all_trees:
         # treat "" and NULL equally, like fill_tree()
@@ -543,13 +834,7 @@ def get_all_user_details(
             query = query.filter(sa.or_(User.tree == tree, is_treeless))
         else:
             query = query.filter(User.tree == tree)
-    users = query.all()
-    return [
-        _get_user_detail(
-            user, include_guid=include_guid, include_oidc_accounts=include_oidc_accounts
-        )
-        for user in users
-    ]
+    return query
 
 
 def get_permissions(username: str, tree: str | None) -> Set[str]:
@@ -620,7 +905,7 @@ def config_get(key: str) -> Optional[str]:
     return config.value
 
 
-def config_get_all() -> Dict[str, str]:
+def config_get_all() -> Dict[str, str | None]:
     """Get all config items as dictionary."""
     query = user_db.session.query(Config)  # pylint: disable=no-member
     configs = query.all()
@@ -650,7 +935,7 @@ def config_delete(key: str) -> None:
         user_db.session.commit()  # pylint: disable=no-member
 
 
-def get_tree_usage(tree: str) -> Optional[dict[str, int]]:
+def get_tree_usage(tree: str) -> Optional[dict[str, int | None]]:
     """Get tree usage info."""
     query = user_db.session.query(Tree)  # pylint: disable=no-member
     tree_obj: Tree = query.filter_by(id=tree).scalar()
@@ -666,7 +951,7 @@ def get_tree_usage(tree: str) -> Optional[dict[str, int]]:
     }
 
 
-def get_tree_permissions(tree: str) -> Optional[dict[str, int]]:
+def get_tree_permissions(tree: str) -> Optional[dict[str, int | None]]:
     """Get tree permissions."""
     query = user_db.session.query(Tree)  # pylint: disable=no-member
     tree_obj: Tree = query.filter_by(id=tree).scalar()
@@ -695,6 +980,22 @@ def set_tree_usage(
     if usage_ai is not None:
         tree_obj.usage_ai = usage_ai
     user_db.session.add(tree_obj)  # pylint: disable=no-member
+    user_db.session.commit()  # pylint: disable=no-member
+
+
+def add_tree_usage_media(tree: str, size: int) -> None:
+    """Add `size` bytes to the tree's media usage.
+
+    Done atomically in the database, so concurrent uploads don't lose each
+    other's increment. An unknown usage is left alone, as the next quota check
+    computes it from scratch.
+    """
+    statement = (
+        sa.update(Tree)
+        .where(Tree.id == tree, Tree.usage_media.is_not(None))
+        .values(usage_media=Tree.usage_media + size)
+    )
+    user_db.session.execute(statement)  # pylint: disable=no-member
     user_db.session.commit()  # pylint: disable=no-member
 
 
@@ -790,6 +1091,7 @@ def get_user_oidc_accounts(user_id: str) -> List[Dict[str, Any]]:
     oidc_accounts = query.filter_by(user_id=user_id).all()
     return [
         {
+            "id": account.id,
             "provider_id": account.provider_id,
             "subject_id": account.subject_id,
             "email": account.email,
@@ -799,19 +1101,182 @@ def get_user_oidc_accounts(user_id: str) -> List[Dict[str, Any]]:
     ]
 
 
+# Results of `unlink_oidc_account`.
+UNLINKED = "unlinked"
+UNLINK_NOT_FOUND = "not_found"
+UNLINK_LAST = "last"
+
+
+def unlink_oidc_account(user_id: str, account_id: int, allow_last: bool) -> str:
+    """Remove one of a user's OIDC accounts.
+
+    The last one is only removed if `allow_last` is true. Two unlinks at once
+    must not remove the last two, so the check runs under a write lock.
+    """
+    # A no-op update takes the write lock before reading: it locks the user's
+    # rows in PostgreSQL and the database in SQLite, where SELECT ... FOR UPDATE
+    # does nothing. A concurrent unlink waits for it and then reads the result.
+    user_db.session.execute(  # pylint: disable=no-member
+        sa.update(OIDCAccount)
+        .where(OIDCAccount.user_id == user_id)
+        .values(provider_id=OIDCAccount.provider_id)
+    )
+    accounts = (
+        user_db.session.query(OIDCAccount)  # pylint: disable=no-member
+        .filter_by(user_id=user_id)
+        .all()
+    )
+    account = next((a for a in accounts if a.id == account_id), None)
+    if account is None:
+        user_db.session.rollback()  # pylint: disable=no-member
+        return UNLINK_NOT_FOUND
+    if len(accounts) == 1 and not allow_last:
+        user_db.session.rollback()  # pylint: disable=no-member
+        return UNLINK_LAST
+    user_db.session.delete(account)  # pylint: disable=no-member
+    user_db.session.commit()  # pylint: disable=no-member
+    return UNLINKED
+
+
+class UserMergeError(ValueError):
+    """Raised when two users can't be merged."""
+
+
+def _free_label(label: str, taken: set[str]) -> str:
+    """Return the label, or the label with a number appended, not in `taken`."""
+    if label not in taken:
+        return label
+    number = 2
+    while True:
+        suffix = f" ({number})"
+        candidate = label[: ACCESS_TOKEN_LABEL_MAX_LENGTH - len(suffix)] + suffix
+        if candidate not in taken:
+            return candidate
+        number += 1
+
+
+def merge_users(
+    source_id: str,
+    target_id: str,
+    source_tree: Optional[str],
+    target_tree: Optional[str],
+) -> None:
+    """Merge the source user into the target user and delete the source.
+
+    The target keeps its own name, password, e-mail address, role and tree.
+    The source's OIDC accounts, persistent access tokens, push subscriptions
+    and tasks move to the target; its API keys are deleted. Raise `ValueError`
+    if a user doesn't exist and `UserMergeError` if they can't be merged.
+
+    The caller checks that the users belong to the same tree, which needs the
+    app's tree configuration, and passes the trees it checked, as stored for
+    the users. The merge is refused if either has changed in the meantime.
+    """
+    session = user_db.session  # pylint: disable=no-member
+    if str(source_id) == str(target_id):
+        raise UserMergeError("Cannot merge a user into itself")
+    # A no-op update takes the write lock before reading, as in
+    # `unlink_oidc_account`. Locking in a fixed order keeps two merges in
+    # opposite directions from deadlocking in PostgreSQL.
+    for user_id in sorted([str(source_id), str(target_id)]):
+        session.execute(
+            sa.update(User).where(User.id == user_id).values(name=User.name)
+        )
+    source = session.query(User).filter_by(id=source_id).scalar()
+    target = session.query(User).filter_by(id=target_id).scalar()
+    if source is None or target is None:
+        session.rollback()
+        raise ValueError("User not found")
+    if source.tree != source_tree or target.tree != target_tree:
+        session.rollback()
+        raise UserMergeError("A user's tree has changed")
+    if (source.role or 0) > (target.role or 0):
+        session.rollback()
+        raise UserMergeError("The user to merge has a higher role than the target")
+
+    try:
+        # The children are moved explicitly, as SQLite doesn't enforce the foreign
+        # keys here (see `delete_user`).
+        session.execute(
+            sa.update(OIDCAccount)
+            .where(OIDCAccount.user_id == source.id)
+            .values(user_id=target.id)
+        )
+        session.execute(
+            sa.update(PushSubscription)
+            .where(PushSubscription.user_id == source.id)
+            .values(user_id=target.id)
+        )
+        session.execute(
+            sa.update(TaskTree)
+            .where(TaskTree.user_id == str(source.id))
+            .values(user_id=str(target.id))
+        )
+        # API keys authenticate as the source user, so they end with it
+        session.execute(sa.delete(ApiKey).where(ApiKey.user_id == source.id))
+
+        target_tokens = session.query(AccessToken).filter_by(user_id=target.id).all()
+        source_tokens = session.query(AccessToken).filter_by(user_id=source.id).all()
+        for token in source_tokens:
+            others = [other for other in target_tokens if other.scope == token.scope]
+            if token.scope in ACCESS_TOKEN_SCOPES_MULTIPLE:
+                # The maximum number of tokens can be exceeded here, as when
+                # creating tokens concurrently; it only limits the table's size.
+                # The source's other labels are taken as well: those not
+                # clashing with the target's keep their name, and a renamed
+                # token never clashes with one of the source's.
+                taken = {other.label for other in others} | {
+                    other.label
+                    for other in source_tokens
+                    if other is not token
+                    and other.scope == token.scope
+                    and other.user_id == source.id
+                }
+                token.label = _free_label(token.label, taken)
+            elif token.token_hash is None or any(
+                other.token_hash is not None for other in others
+            ):
+                # one token per user: keep the target's active one
+                session.delete(token)
+                continue
+            else:
+                # the target has none, or only a revoked one, which must be
+                # gone before the move, for the unique constraint
+                for other in others:
+                    session.delete(other)
+                session.flush()
+            token.user_id = target.id
+            target_tokens.append(token)
+
+        # move the tokens before the user is deleted, which would cascade in
+        # PostgreSQL
+        session.flush()
+        session.delete(source)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+
 class User(user_db.Model):  # type: ignore
     """User table class for sqlalchemy."""
 
     __tablename__ = "users"
 
-    id = mapped_column(GUID, primary_key=True)
-    name = mapped_column(sa.String, unique=True, nullable=False)
-    email = mapped_column(sa.String, index=True)
-    fullname = mapped_column(sa.String)
-    pwhash = mapped_column(sa.String, nullable=False)
-    role = mapped_column(sa.Integer, default=0)
-    tree = mapped_column(sa.String, index=True)
-    settings = mapped_column(sa.JSON, nullable=True)
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True)
+    name: Mapped[str] = mapped_column(sa.String, unique=True, nullable=False)
+    email: Mapped[str | None] = mapped_column(sa.String, index=True)
+    fullname: Mapped[str | None] = mapped_column(sa.String)
+    pwhash: Mapped[str] = mapped_column(sa.String, nullable=False)
+    # nullable in the schema, but always set via the default
+    role: Mapped[int] = mapped_column(sa.Integer, nullable=True, default=0)
+    tree: Mapped[str | None] = mapped_column(sa.String, index=True)
+    # private per-user settings, see `get_user_settings`
+    settings: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON, nullable=True)
+    # copied into refresh tokens; increasing it makes all existing ones invalid
+    token_version: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default="0"
+    )
 
     def __repr__(self):
         """Return string representation of instance."""
@@ -840,23 +1305,36 @@ class AccessToken(user_db.Model):  # type: ignore
 
     __tablename__ = "access_tokens"
 
-    id = mapped_column(sa.Integer, primary_key=True, autoincrement=True)
-    user_id = mapped_column(
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
         GUID, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    scope = mapped_column(sa.String(64), nullable=False, index=True)
-    token_hash = mapped_column(sa.String(64), nullable=True)
-    created_at = mapped_column(
+    scope: Mapped[str] = mapped_column(sa.String(64), nullable=False, index=True)
+    token_hash: Mapped[str | None] = mapped_column(sa.String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, server_default=sa.func.now()
     )
-    updated_at = mapped_column(
+    updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, server_default=sa.func.now()
     )
-    revoked_at = mapped_column(sa.DateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(sa.DateTime, nullable=True)
+    # empty for scopes with a single token per user
+    label: Mapped[str] = mapped_column(
+        sa.String(ACCESS_TOKEN_LABEL_MAX_LENGTH),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(sa.DateTime, nullable=True)
 
     __table_args__ = (
-        sa.UniqueConstraint("user_id", "scope", name="uq_access_tokens_user_scope"),
+        sa.UniqueConstraint(
+            "user_id", "scope", "label", name="uq_access_tokens_user_scope_label"
+        ),
         sa.Index("ix_access_tokens_token_hash", "token_hash", unique=True),
+        # Token IDs are used to revoke tokens, so they must never be reused,
+        # which SQLite does for the highest ID without AUTOINCREMENT.
+        {"sqlite_autoincrement": True},
     )
 
     def __repr__(self):
@@ -895,14 +1373,35 @@ class ApiKey(user_db.Model):  # type: ignore
         )
 
 
+class PushSubscription(user_db.Model):  # type: ignore
+    """Browser Web Push subscription table class for SQLAlchemy."""
+
+    __tablename__ = "push_subscriptions"
+
+    id = mapped_column(sa.Integer, primary_key=True, autoincrement=True)
+    user_id = mapped_column(
+        GUID, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    endpoint = mapped_column(sa.Text, nullable=False)
+    endpoint_hash = mapped_column(
+        sa.String(64), nullable=False, unique=True, index=True
+    )
+    p256dh = mapped_column(sa.Text, nullable=False)
+    auth = mapped_column(sa.Text, nullable=False)
+
+    def __repr__(self):
+        """Return a representation that does not expose subscription secrets."""
+        return f"<PushSubscription(id='{self.id}', user_id='{self.user_id}')>"
+
+
 class Config(user_db.Model):  # type: ignore
     """Config table class for sqlalchemy."""
 
     __tablename__ = "configuration"
 
-    id = mapped_column(sa.Integer, primary_key=True)
-    key = mapped_column(sa.String, unique=True, nullable=False)
-    value = mapped_column(sa.String)
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(sa.String, unique=True, nullable=False)
+    value: Mapped[str | None] = mapped_column(sa.String)
 
     def __repr__(self):
         """Return string representation of instance."""
@@ -914,16 +1413,18 @@ class Tree(user_db.Model):  # type: ignore
 
     __tablename__ = "trees"
 
-    id = mapped_column(sa.String, primary_key=True)
-    quota_media = mapped_column(sa.BigInteger)
-    quota_people = mapped_column(sa.Integer)
-    quota_ai = mapped_column(sa.Integer)
-    usage_media = mapped_column(sa.BigInteger)
-    usage_people = mapped_column(sa.Integer)
-    usage_ai = mapped_column(sa.Integer)
-    min_role_ai = mapped_column(sa.Integer)
-    enabled = mapped_column(sa.Integer, default=1, server_default="1")
-    config = mapped_column(sa.JSON, nullable=True)
+    id: Mapped[str] = mapped_column(sa.String, primary_key=True)
+    quota_media: Mapped[int | None] = mapped_column(sa.BigInteger)
+    quota_people: Mapped[int | None] = mapped_column(sa.Integer)
+    quota_ai: Mapped[int | None] = mapped_column(sa.Integer)
+    usage_media: Mapped[int | None] = mapped_column(sa.BigInteger)
+    usage_people: Mapped[int | None] = mapped_column(sa.Integer)
+    usage_ai: Mapped[int | None] = mapped_column(sa.Integer)
+    min_role_ai: Mapped[int | None] = mapped_column(sa.Integer)
+    enabled: Mapped[int | None] = mapped_column(
+        sa.Integer, default=1, server_default="1"
+    )
+    config: Mapped[dict | None] = mapped_column(sa.JSON, nullable=True)
 
     def __repr__(self):
         """Return string representation of instance."""
@@ -935,14 +1436,14 @@ class OIDCAccount(user_db.Model):  # type: ignore
 
     __tablename__ = "oidc_accounts"
 
-    id = mapped_column(sa.Integer, primary_key=True, autoincrement=True)
-    user_id = mapped_column(
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
         GUID, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    provider_id = mapped_column(sa.String(64), nullable=False)
-    subject_id = mapped_column(sa.String(255), nullable=False)
-    email = mapped_column(sa.String(255), nullable=True, index=True)
-    created_at = mapped_column(
+    provider_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    subject_id: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(sa.String(255), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, server_default=sa.func.now()
     )
 
@@ -958,16 +1459,40 @@ class OIDCAccount(user_db.Model):  # type: ignore
 
 
 class TaskTree(user_db.Model):  # type: ignore
-    """Audit table linking Celery task IDs to the tree and user that triggered them."""
+    """Lifecycle of a background task: the source of truth for its state.
+
+    See gramps_webapi/util/task_state.py. ``lock_key`` is set only while the task is
+    active, so the unique constraint on (tree, lock_key) allows one active
+    task per tree and key, while finished tasks and unlocked tasks (NULL key)
+    never conflict.
+    """
 
     __tablename__ = "task_tree"
 
-    task_id = mapped_column(sa.String(155), primary_key=True)
-    tree = mapped_column(sa.String, index=True)
-    user_id = mapped_column(sa.String, index=True)
-    name = mapped_column(sa.String, nullable=False)
-    created_at = mapped_column(
+    task_id: Mapped[str] = mapped_column(sa.String(155), primary_key=True)
+    tree: Mapped[str | None] = mapped_column(sa.String, index=True)
+    user_id: Mapped[str | None] = mapped_column(sa.String, index=True)
+    name: Mapped[str] = mapped_column(sa.String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, server_default=sa.func.now()
+    )
+    # queued / running / succeeded / failed / lost; unknown for rows
+    # recorded before the lifecycle was tracked here
+    status: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, server_default="unknown"
+    )
+    lock_key: Mapped[str | None] = mapped_column(sa.String(64))
+    rerun: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, server_default=sa.false()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    # JSON: progress while running, return value or error payload when done
+    result: Mapped[str | None] = mapped_column(sa.Text)
+
+    __table_args__ = (
+        sa.UniqueConstraint("tree", "lock_key", name="uq_task_tree_tree_lock_key"),
     )
 
     def __repr__(self):

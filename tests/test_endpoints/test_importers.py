@@ -148,6 +148,40 @@ class TestImportersExtensionFile(unittest.TestCase):
         assert "error" in rv.json
         assert "empty" in rv.json["error"]["message"]
 
+    def test_importers_unknown_extension_leaves_no_file(self):
+        """Test that an unknown extension is rejected before the body is stored."""
+        headers = fetch_header(self.client, role=ROLE_OWNER)
+        export_dir = self.test_app.config["EXPORT_DIR"]
+        os.makedirs(export_dir, exist_ok=True)
+        files_before = set(os.listdir(export_dir))
+        rv = self.client.post(
+            f"{TEST_URL}missing/file",
+            data=b"some content",
+            headers=headers,
+        )
+        assert rv.status_code == 404
+        assert set(os.listdir(export_dir)) == files_before
+
+    def test_importers_truncated_upload(self):
+        """Test that a body shorter than its Content-Length is rejected and removed."""
+        headers = fetch_header(self.client, role=ROLE_OWNER)
+        export_dir = self.test_app.config["EXPORT_DIR"]
+        os.makedirs(export_dir, exist_ok=True)
+        files_before = set(os.listdir(export_dir))
+        rv = self.client.post(
+            f"{TEST_URL}gramps/file",
+            data=b"<?xml",
+            headers=headers,
+            # like gunicorn, which does not raise on a short body
+            environ_overrides={
+                "CONTENT_LENGTH": "1000",
+                "wsgi.input_terminated": True,
+            },
+        )
+        assert rv.status_code == 400
+        assert "received 5 of 1000 bytes" in rv.json["error"]["message"]
+        assert set(os.listdir(export_dir)) == files_before
+
     def test_importers_example_data(self):
         """Test importing example.gramps."""
         db_file = os.path.join(self.dbpath, "sqlite.db")
@@ -329,6 +363,7 @@ class TestImportersGedcom(unittest.TestCase):
 1 SEX F
 1 BIRT
 2 DATE 25 DEC 1960
+2 QUAY 3
 0 @I2@ INDI
 1 NAME Bob /Brown/
 1 SEX M
@@ -346,6 +381,10 @@ class TestImportersGedcom(unittest.TestCase):
             headers=headers,
         )
         assert rv.status_code == 201
+        # response should carry the counts and the import report
+        assert rv.json["people"] == 2
+        report = "\n".join(rv.json["messages"])
+        assert "QUAY" in report
         # database should have 2 more people
         rv = check_success(self, f"{BASE_URL}/people/")
         assert len(rv) == people_before + 2

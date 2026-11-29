@@ -1,62 +1,41 @@
 """Tests for ordered object-type groups in full-text search."""
 
-import gettext
-import locale
+import uuid
 
-if not hasattr(locale, "textdomain"):
-    locale.textdomain = gettext.textdomain
-    locale.bindtextdomain = gettext.bindtextdomain
+import pytest
 
-from gramps_webapi.api.search.indexer import SearchIndexerBase
+from gramps_webapi.api.search.indexer import SearchIndexer
+from gramps_webapi.api.search.text import ObjectRows, tokenize
 
 
-class FakeCollection:
-    """Small in-memory stand-in for the search collection."""
-
-    def __init__(self):
-        types = ["person", "family", "note", "event", "event", "event", "event"]
-        self.documents = [
-            {
-                "metadata": {"handle": f"handle-{index}", "type": object_type},
-                "rank": 1 / (index + 1),
-                "content": f"content-{index}",
-            }
-            for index, object_type in enumerate(types)
-        ]
-
-    def query(self, query, *, limit, offset, order_by, where, vector_search):
-        del query, order_by, vector_search
-        documents = self.documents
-        if where and "type" in where:
-            allowed_types = where["type"]["$in"]
-            documents = [
-                document
-                for document in documents
-                if document["metadata"]["type"] in allowed_types
-            ]
-        return {
-            "total": len(documents),
-            "results": documents[offset : offset + limit],
-        }
+@pytest.fixture
+def indexer(tmp_path):
+    """An empty SQLite index of a new tree."""
+    indexer = SearchIndexer(
+        tree=f"test-{uuid.uuid4().hex}", db_url=f"sqlite:///{tmp_path}/search.db"
+    )
+    yield indexer
+    indexer._delete_all()
 
 
-def test_search_respects_requested_object_type_priority_across_pages():
+def _rows(handle, obj_type, text="Lewis von"):
+    docs = [("own", "all", False, " ".join(tokenize(f"{handle} {text}")))]
+    return ObjectRows(handle, obj_type, False, 1.0, docs, [])
+
+
+def test_search_respects_requested_object_type_priority_across_pages(indexer):
     """Requested object types group results in that order before paging."""
-    indexer = object.__new__(SearchIndexerBase)
-    indexer.index = FakeCollection()
-    indexer.index_public = indexer.index
-    indexer.use_semantic_text = False
+    types = ["person", "family", "note", "event", "event", "event", "event"]
+    indexer._add_objects(
+        [_rows(f"H{index}", object_type) for index, object_type in enumerate(types)]
+    )
     object_types = ["event", "person", "family", "note"]
 
     total, first_page = indexer.search(
         "Lewis von", page=1, pagesize=3, object_types=object_types
     )
     assert total == 7
-    assert [hit["object_type"] for hit in first_page] == [
-        "event",
-        "event",
-        "event",
-    ]
+    assert [hit["object_type"] for hit in first_page] == ["event"] * 3
     assert [hit["rank"] for hit in first_page] == [0, 1, 2]
 
     total, second_page = indexer.search(
@@ -69,3 +48,19 @@ def test_search_respects_requested_object_type_priority_across_pages():
         "family",
     ]
     assert [hit["rank"] for hit in second_page] == [3, 4, 5]
+
+    total, third_page = indexer.search(
+        "Lewis von", page=3, pagesize=3, object_types=object_types
+    )
+    assert total == 7
+    assert [hit["object_type"] for hit in third_page] == ["note"]
+
+    total, past_end = indexer.search(
+        "Lewis von", page=4, pagesize=3, object_types=object_types
+    )
+    assert total == 7 and past_end == []
+
+    # listing all objects is grouped the same way
+    total, listed = indexer.search("*", page=1, pagesize=5, object_types=object_types)
+    assert total == 7
+    assert [hit["object_type"] for hit in listed] == ["event"] * 4 + ["person"]

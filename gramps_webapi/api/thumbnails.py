@@ -2,10 +2,9 @@
 
 from io import BytesIO
 from flask import current_app, send_file
-from PIL import ImageOps
 from .cache import thumbnail_cache, thumbnail_cache_key
 from .media import get_media_handler
-from .image import image_thumbnail, save_image_buffer
+from .image import exif_transpose, image_thumbnail, save_image_buffer
 
 # Common frontend sizes, including high-DPI variants. Custom crops stay on demand.
 THUMBNAIL_SIZES = (
@@ -30,14 +29,14 @@ def generate_media_thumbnails(db, tree, handle):
     ):
         return 0
     handler = get_media_handler(db, tree).get_file_handler(handle, db_handle=db)
-    source = ImageOps.exif_transpose(handler.get_thumbnail_image(max(THUMBNAIL_SIZES)))
+    source = exif_transpose(handler.get_thumbnail_image(max(THUMBNAIL_SIZES)))
     encoded = {}
     count = 0
     for size in THUMBNAIL_SIZES:
         path = f"/api/media/{handle}/thumbnail/{size}"
         for square in (False, True):
             query = {"square": str(square).lower()}
-            key = thumbnail_cache_key(tree, media.checksum, path, query)
+            key = thumbnail_cache_key(tree, media.checksum, path, query, mime=media.mime)
             # Repair overwrites cached responses as well as filling missing ones.
             with current_app.test_request_context(path, query_string=query):
                 # Larger requests share the native-size encoding, never upscale.

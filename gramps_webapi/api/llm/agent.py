@@ -21,13 +21,30 @@
 
 from __future__ import annotations
 
+import warnings
+from dataclasses import replace
+
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import ProcessHistory
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    SystemPromptPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers import infer_provider_class
+from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from .deps import AgentDeps
+from .propose import (
+    WRITE_PROPOSALS_PROMPT,
+    propose_change,
+    propose_delete,
+)
 from .tools import (
     filter_events,
     filter_families,
@@ -35,15 +52,24 @@ from .tools import (
     get_current_date,
     get_event,
     get_family,
+    get_note,
     get_person,
     get_place,
     search_genealogy_database,
 )
 
+# rough character equivalent of an image's tokens
+IMAGE_CHARS = 6000
+
 
 def _part_chars(part) -> int:
     """Rough character count of a message part."""
     content = getattr(part, "content", None)
+    if isinstance(content, list) and isinstance(part, UserPromptPart):
+        # text and images; str() of an image would count its bytes
+        return sum(
+            len(item) if isinstance(item, str) else IMAGE_CHARS for item in content
+        )
     if content is not None:
         return len(content) if isinstance(content, str) else len(str(content))
     args = getattr(part, "args", None)
@@ -52,40 +78,94 @@ def _part_chars(part) -> int:
     return 0
 
 
-def _trim_history(
+OMITTED_TOOL_RESULT = (
+    "[Result omitted from history to save space. "
+    "Call the tool again if you need the details.]"
+)
+
+
+def _compact_history(
     ctx: RunContext[AgentDeps], messages: list[ModelMessage]
 ) -> list[ModelMessage]:
-    """Drop oldest complete user turns when history exceeds 3× the context budget.
+    """Keep the history within 3× the context budget.
 
-    A "turn" is everything from one ModelRequest[UserPromptPart] up to (but not
-    including) the next. Turns are always dropped as units to keep ToolCallPart /
-    ToolReturnPart pairs intact.
+    First, tool results are replaced with a placeholder, oldest first, until
+    the history fits. The last message is left untouched, as it holds the
+    results the model is about to use. Only if that is not enough are the
+    oldest turns dropped. The system prompt and the current turn are always
+    kept, so the model keeps its instructions and the question it is
+    answering, and every tool call keeps its result.
     """
     budget = ctx.deps.max_context_length * 3
+    total = sum(_part_chars(p) for msg in messages for p in msg.parts)
 
+    compacted = list(messages)
+    for i, msg in enumerate(messages[:-1]):
+        if total <= budget:
+            break
+        if not isinstance(msg, ModelRequest):
+            continue
+        parts = []
+        for part in msg.parts:
+            size = _part_chars(part)
+            if isinstance(part, ToolReturnPart) and size > len(OMITTED_TOOL_RESULT):
+                total -= size - len(OMITTED_TOOL_RESULT)
+                part = replace(part, content=OMITTED_TOOL_RESULT)
+            parts.append(part)
+        compacted[i] = replace(msg, parts=parts)
+
+    if total <= budget:
+        return compacted
+    return _drop_old_turns(compacted, total, budget)
+
+
+def _drop_old_turns(
+    messages: list[ModelMessage], total: int, budget: int
+) -> list[ModelMessage]:
+    """Drop the oldest complete turns until the history fits the budget.
+
+    A turn starts with a request containing a user prompt. The current turn is
+    never dropped, and the system prompt is moved to the first kept request.
+    """
     turn_starts = [
         i
         for i, msg in enumerate(messages)
         if isinstance(msg, ModelRequest)
         and any(isinstance(p, UserPromptPart) for p in msg.parts)
     ]
+    start = 0
+    for turn_start in turn_starts[1:]:
+        if total <= budget:
+            break
+        total -= sum(
+            _part_chars(p)
+            for msg in messages[start:turn_start]
+            for p in msg.parts
+            if not isinstance(p, SystemPromptPart)
+        )
+        start = turn_start
+    if start == 0:
+        return messages
 
-    total = sum(_part_chars(p) for msg in messages for p in msg.parts)
+    system_parts = [
+        p
+        for msg in messages[:start]
+        for p in msg.parts
+        if isinstance(p, SystemPromptPart)
+    ]
+    first = messages[start]
+    assert isinstance(first, ModelRequest)  # turns start with a request
+    return [replace(first, parts=[*system_parts, *first.parts]), *messages[start + 1 :]]
 
-    while total > budget and len(turn_starts) > 1:
-        drop_to = turn_starts[1]
-        total -= sum(_part_chars(p) for msg in messages[:drop_to] for p in msg.parts)
-        messages = messages[drop_to:]
-        turn_starts = [i - drop_to for i in turn_starts[1:]]
 
-    return messages
+SEARCH_STRATEGY_FULLTEXT = """search_genealogy_database matches exact names or
+phrases literally; search for the specific words you expect in the records."""
 
-
-SYSTEM_PROMPT = """You are an assistant for answering questions about a user's family history.
+SYSTEM_PROMPT_TEMPLATE = """You are an assistant for answering questions about a user's family history.
 
 Always respond in the same language the user is writing in.
 
-Use the available tools to retrieve information from the genealogy database. Base your answers ONLY on what the tools return — never invent facts, dates, names, or relationships. If you cannot find the information, say so. If the user refers to themselves ("I", "my", "me"), ask for their name in the family tree.
+Use the available tools to retrieve information from the genealogy database. Base your answers ONLY on what the tools return — never invent facts, dates, names, or relationships. If you cannot find the information, say so. Always search the database before answering, even about well-known or historical people: the tree may contain them. If the tree does not record something (e.g. a person has no recorded children), do not keep searching: say so, mention related information you already found (e.g. in a note), and never fill gaps from general knowledge. If the user refers to themselves as a person in the family tree ("I", "me", "my grandfather"), ask for their name in the tree. "My tree" or "my family tree" just means the database you are searching.
 
 Answer what was asked. Do not include details from retrieved records that are not relevant to the question.
 
@@ -95,15 +175,27 @@ SEARCH STRATEGY
 Prefer filter_people / filter_families / filter_events for concrete criteria
 (names, dates, places) — they are more precise than search.
 
-For search_genealogy_database:
-- search_type="fulltext": exact names or phrases to match literally
-- search_type="semantic" (default): open-ended or conceptual queries; phrase
-  the query as a description of the content to find, not as a question about it.
+{search_strategy}
+
+
+FILTER QUERIES
+
+The filter tools take a `query`, a Python-like expression on the fields of the objects (see the tool descriptions for the fields and examples):
+
+- Combine conditions with `and`, `or`, `not` and parentheses.
+- Text: `'Smith' in surname` matches part of the text, ignoring case. Prefer it to `==`, which is exact and case-sensitive.
+- Follow links with dots, e.g. `birth.date.sortval` or `mother.birth.date.sortval`.
+- Dates: compare `date.sortval` with `Date('1850')`, the start of 1850. Born in 1850: `Date('1850') <= birth.date.sortval < Date('1851')`. A missing date has the sortval 0, so give "before" a lower bound: `0 < birth.date.sortval < Date('1900')`. Approximate dates ("about 1850") compare like exact ones.
+- Lists: `any(events, condition)` is true if an item matches; `len(children)` counts the items, `len(children, condition)` the matching ones.
+- Constants: `Person.FEMALE`, `EventType.BURIAL`, `FamilyRelType.MARRIED` etc. Custom event types: `type.string == 'Coronation'`.
+- Arithmetic is not supported, e.g. no ages computed from two dates.
+- Places: use the place parameters, or the function `located_in` in the query, with the place's field first, e.g. `located_in(birth.place, 'Denmark')` or `located_in(mother.birth.place, 'Denmark')`. Both also match enclosing places, e.g. a city in Denmark. Never compare place names in the query yourself: the name of a place does not include its country.
+- If a query is invalid, the error names the valid fields or constants: fix the query and try again.
 
 
 MULTI-STEP LOOKUPS
 
-Call get_person, get_family, get_event, or get_place when you need details not in your current results. The links in tool results encode the object type in their path: `/person/ID` → get_person, `/family/ID` → get_family, `/event/ID` → get_event, `/place/ID` → get_place. Always use the matching tool for the link you are following.
+Call get_person, get_family, get_event, get_place, or get_note when you need details not in your current results. The links in tool results encode the object type in their path: `/person/ID` → get_person, `/family/ID` → get_family, `/event/ID` → get_event, `/place/ID` → get_place, `/note/ID` → get_note. Always use the matching tool for the link you are following. Records only show the beginning of their notes; call get_note when a note may contain the answer.
 
 
 RELATIONSHIP QUERIES
@@ -122,35 +214,74 @@ For "who did X marry" or "what children did X have", use get_person — it inclu
 
 FORMATTING
 
-Use Markdown freely. When tool results contain links like [Name](/person/I0044), include them in your response exactly as they appear — never modify the path and never drop the link. Every person, family, event, place, source, citation, repository, note, and media object should be linked."""
+Use Markdown freely. When tool results contain links like [Name](/person/I0044), include them in your response exactly as they appear — never modify the path and never drop the link. Every person, family, event, place, source, citation, repository, note, and media object should be linked. This includes the person the user asked about: the first time you mention them, link them using the name and link from the record you retrieved, not the user's wording. Different people often share the same name, so always use the link of the specific record you looked up. Example: "[Mary Smith](/person/I1234) was born on 3 May 1850 in [Bristol](/place/P0567).\""""
+
+
+def _has_provider_prefix(model_name: str) -> bool:
+    """Whether the model name starts with a provider known to Pydantic AI.
+
+    A colon alone is not enough: Ollama model names like "qwen2.5:7b" use it
+    to separate the model from its tag.
+    """
+    if ":" not in model_name:
+        return False
+    provider_name = model_name.split(":", maxsplit=1)[0]
+    try:
+        with warnings.catch_warnings():
+            # deprecation warnings are emitted again when the model is created
+            warnings.simplefilter("ignore")
+            infer_provider_class(provider_name)
+    except ValueError:
+        return False
+    except ImportError:
+        # a known provider whose optional dependency is not installed;
+        # creating the model raises an ImportError that names the package
+        return True
+    return True
 
 
 def create_agent(
     model_name: str,
     base_url: str | None = None,
     system_prompt_override: str | None = None,
+    allow_write_proposals: bool = False,
     api_key: str | None = None,
 ) -> Agent[AgentDeps, str]:
     """Create a Pydantic AI agent with the specified model.
 
     Args:
-        model_name: The name of the LLM model to use. If it contains a colon (e.g.,
-            "mistral:mistral-large-latest" or "openai:gpt-4"), it will be treated
-            as a provider-prefixed model name and Pydantic AI will handle provider
-            detection automatically. Otherwise, it will be treated as an OpenAI
-            compatible model name.
-        base_url: Optional base URL for the OpenAI-compatible API (ignored if
-            model_name contains a provider prefix)
-        api_key: API key for an OpenAI-compatible provider.
+        model_name: The name of the LLM model to use. If it starts with a provider
+            prefix known to Pydantic AI (e.g., "mistral:mistral-large-latest" or
+            "anthropic:claude-sonnet-4-5") and no base URL is given, Pydantic AI
+            will handle provider detection automatically. Otherwise (e.g.,
+            "gpt-4", "openai:gpt-4" or "qwen2.5:7b"), it will be treated as an
+            OpenAI compatible model name.
+        base_url: Optional base URL for the OpenAI-compatible API. If given,
+            also a model name with a provider prefix is sent to it, except for
+            "ollama:", where it takes precedence over the OLLAMA_BASE_URL
+            environment variable.
         system_prompt_override: Optional override for the system prompt
+        allow_write_proposals: Whether to add the tools that propose changes,
+            and their instructions to the system prompt
+        api_key: API key for an OpenAI-compatible provider.
 
     Returns:
         A configured Pydantic AI agent
     """
     # If model name has a provider prefix (e.g., "mistral:model-name"),
     # let Pydantic AI handle provider detection automatically
-    if ":" in model_name and not base_url and not model_name.startswith("openai:"):
-        model: str | OpenAIChatModel = model_name
+    if model_name.startswith("ollama:") and base_url:
+        model: str | OpenAIChatModel = OllamaModel(
+            model_name.removeprefix("ollama:"),
+            provider=OllamaProvider(base_url=base_url),
+        )
+    elif (
+        not base_url
+        # "openai:" models use the configured API key below
+        and not model_name.startswith("openai:")
+        and _has_provider_prefix(model_name)
+    ):
+        model = model_name
     else:
         # Otherwise, use OpenAI-compatible provider with optional base_url
         provider = OpenAIProvider(
@@ -166,13 +297,17 @@ def create_agent(
             provider=provider,
         )
 
-    system_prompt = system_prompt_override or SYSTEM_PROMPT
+    system_prompt = system_prompt_override or SYSTEM_PROMPT_TEMPLATE.format(
+        search_strategy=SEARCH_STRATEGY_FULLTEXT
+    )
+    if allow_write_proposals:
+        system_prompt += WRITE_PROPOSALS_PROMPT
 
     agent = Agent(
         model,
         deps_type=AgentDeps,
         system_prompt=system_prompt,
-        capabilities=[ProcessHistory(_trim_history)],
+        capabilities=[ProcessHistory(_compact_history)],
     )
     agent.tool(get_current_date)
     agent.tool(search_genealogy_database)
@@ -180,7 +315,13 @@ def create_agent(
     agent.tool(get_family)
     agent.tool(get_event)
     agent.tool(get_place)
+    agent.tool(get_note)
     agent.tool(filter_people)
     agent.tool(filter_events)
     agent.tool(filter_families)
+    if allow_write_proposals:
+        # invalid arguments are returned to the model, which may need a few
+        # attempts to get the format right
+        agent.tool(retries=3)(propose_change)
+        agent.tool(retries=3)(propose_delete)
     return agent

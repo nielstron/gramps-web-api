@@ -22,7 +22,7 @@
 from typing import Dict
 
 from flask import Response, abort
-from gramps.gen.utils.alive import probably_alive, probably_alive_range
+from gramps.gen.utils import alive
 from marshmallow import Schema
 from webargs import fields, validate
 
@@ -31,7 +31,7 @@ from ..blueprint import api_blueprint
 from ..util import get_db_handle, get_locale_for_language
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
-from .schemas import LivingDatesSchema, LivingSchema
+from .schemas import DateFormatQueryArgs, LivingDatesSchema, LivingSchema
 from .util import display_date, get_person_by_handle
 
 
@@ -73,7 +73,7 @@ class LivingResource(ProtectedResource, GrampsJSONEncoder):
         if person == {}:
             abort(404)
 
-        data = probably_alive(
+        data = alive.probably_alive(
             person,
             db_handle,
             max_sib_age_diff=args["max_sibling_age_difference"],
@@ -83,7 +83,7 @@ class LivingResource(ProtectedResource, GrampsJSONEncoder):
         return self.response(200, {"living": data})
 
 
-class LivingDatesQueryArgs(Schema):
+class LivingDatesQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /people/<handle>/alive/dates."""
 
     average_generation_gap = fields.Integer(
@@ -124,12 +124,15 @@ class LivingDatesResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args: Dict, handle: Handle) -> Response:
         """Determine estimated birth and death dates."""
         db_handle = get_db_handle()
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         person = get_person_by_handle(db_handle, handle)
         if person == {}:
             abort(404)
 
-        data = probably_alive_range(
+        # looked up on the module, which future_gramps patches
+        data = alive.probably_alive_range(
             person,
             db_handle,
             max_sib_age_diff=args["max_sibling_age_difference"],

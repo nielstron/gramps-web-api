@@ -1,5 +1,6 @@
 pytest
 fakeredis>=2.28
+pytest-xdist
 black
 pylint
 flake8
@@ -7,5 +8,5 @@ mypy
 pydocstyle
 pre-commit
 celery[pytest]
-moto[s3]<5.0.0
+moto[s3]>=5
 PyYAML

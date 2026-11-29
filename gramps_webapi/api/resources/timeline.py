@@ -22,14 +22,13 @@
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from flask import abort
-from gramps.gen.config import config
 from gramps.gen.const import GRAMPS_LOCALE as glocale
 from gramps.gen.db.base import DbReadBase
 from gramps.gen.display.place import PlaceDisplay
 from gramps.gen.errors import HandleError
 from gramps.gen.lib import Date, Event, EventType, Person, Span
 from gramps.gen.relationship import get_relationship_calculator
-from gramps.gen.utils.alive import probably_alive_range
+from gramps.gen.utils import alive
 from gramps.gen.utils.db import (
     get_birth_or_fallback,
     get_death_or_fallback,
@@ -47,10 +46,12 @@ from ..util import get_db_handle, get_locale_for_language
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
 from .filters import apply_filter
-from .schemas import TimelineEventProfileSchema
+from .schemas import DateFormatQueryArgs, TimelineEventProfileSchema
 from .util import (
     display_date,
     format_span,
+    get_fallback_event,
+    get_object_or_none,
     get_person_profile_for_object,
     get_place_profile_for_object,
     get_rating,
@@ -141,6 +142,7 @@ class Timeline:
         """Initialize timeline."""
         self.db_handle = db_handle
         self.timeline: List[Tuple[Event, Person, str, str]] = []
+        self.timeline_handles: Set[str] = set()
         self.dates = dates
         self.start_date = None
         self.end_date = None
@@ -294,15 +296,15 @@ class Timeline:
             end_date=self.end_date,
         ):
             return
-        for item in self.timeline:
-            if item[0].handle == event[0].handle:
-                return
+        if event[0].handle in self.timeline_handles:
+            return
         if self.is_eligible(event[0], relative):
             if self.ratings:
                 count, confidence = get_rating(self.db_handle, event[0])
                 event[0].citations = count
                 event[0].confidence = confidence
             self.timeline.append(event)
+            self.timeline_handles.add(event[0].handle)
 
     def add_person(
         self,
@@ -317,12 +319,17 @@ class Timeline:
         if self.anchor_person and handle == self.anchor_person.handle:
             return
         person = self.db_handle.get_person_from_handle(handle)
+        if person is None:
+            # the private proxy returns None for private people
+            raise HandleError(f"Handle {handle} not found")
         if person.handle not in self.birth_dates:
-            event = get_birth_or_fallback(self.db_handle, person)
+            event = get_fallback_event(get_birth_or_fallback, self.db_handle, person)
             if event:
                 self.birth_dates.update({person.handle: event.date})
         for event_ref in person.event_ref_list:
-            event = self.db_handle.get_event_from_handle(event_ref.ref)
+            event = get_object_or_none(self.db_handle, "Event", event_ref.ref)
+            if event is None:
+                continue
             role = event_ref.get_role().xml_str()
             self.add_event((event, person, "self", role))
         if anchor and not self.anchor_person:
@@ -340,32 +347,62 @@ class Timeline:
                             if self.is_death_indicator(self.timeline[-1][0]):
                                 self.end_date = self.timeline[-1][0].date
                             else:
-                                data = probably_alive_range(person, self.db_handle)
+                                # looked up on the module, which
+                                # future_gramps patches
+                                data = alive.probably_alive_range(
+                                    person, self.db_handle
+                                )
                                 self.end_date = data[1]
 
             for family in person.parent_family_list:
-                self.add_family(family, ancestors=ancestors)
+                self._add_referenced(self.add_family, family, ancestors=ancestors)
 
             for family in person.family_list:
-                self.add_family(
-                    family, anchor=person, ancestors=ancestors, offspring=offspring
+                self._add_referenced(
+                    self.add_family,
+                    family,
+                    anchor=person,
+                    ancestors=ancestors,
+                    offspring=offspring,
                 )
         else:
             for family in person.family_list:
-                self.add_family(family, anchor=person, events_only=True)
+                self._add_referenced(
+                    self.add_family, family, anchor=person, events_only=True
+                )
+
+    def _add_referenced(self, add, handle: Handle, **kwargs) -> None:
+        """Add a referenced object, skipping it if it is missing or hidden."""
+        try:
+            add(handle, **kwargs)
+        except HandleError:
+            pass
 
     def add_relative(self, handle: Handle, ancestors: int = 1, offspring: int = 1):
         """Add events for a relative of the anchor person."""
         person = self.db_handle.get_person_from_handle(handle)
+        if person is None:
+            # the private proxy returns None for private people
+            raise HandleError(f"Handle {handle} not found")
+        # English string for filtering and recursion, localized one for display
+        relationship_en = ""
+        if self.relative_filters or ancestors > 1:
+            calculator = get_relationship_calculator(
+                reinit=True, clocale=default_locale
+            )
+            calculator.set_depth(self.depth)
+            relationship_en = calculator.get_one_relationship(
+                self.db_handle, self.anchor_person, person, olocale=default_locale
+            )
         calculator = get_relationship_calculator(reinit=True, clocale=self.locale)
         calculator.set_depth(self.depth)
         relationship = calculator.get_one_relationship(
-            self.db_handle, self.anchor_person, person
+            self.db_handle, self.anchor_person, person, olocale=self.locale
         )
         if self.relative_filters:
             found = False
             for relative in self.relative_filters:
-                if relative in relationship:
+                if relative in relationship_en:
                     found = True
                     break
             if not found:
@@ -373,40 +410,49 @@ class Timeline:
 
         if self.relative_event_filters:
             for event_ref in person.event_ref_list:
-                event = self.db_handle.get_event_from_handle(event_ref.ref)
+                event = get_object_or_none(self.db_handle, "Event", event_ref.ref)
+                if event is None:
+                    continue
                 role = event_ref.get_role().xml_str()
                 self.add_event((event, person, relationship, role), relative=True)
 
-        event = get_birth_or_fallback(self.db_handle, person)
+        event = get_fallback_event(get_birth_or_fallback, self.db_handle, person)
         if event:
             self.add_event((event, person, relationship, "Primary"), relative=True)
             if person.handle not in self.birth_dates:
                 self.birth_dates.update({person.handle: event.date})
 
-        event = get_death_or_fallback(self.db_handle, person)
+        event = get_fallback_event(get_death_or_fallback, self.db_handle, person)
         if event:
             self.add_event((event, person, relationship, "Primary"), relative=True)
 
         for family_handle in person.family_list:
-            family = self.db_handle.get_family_from_handle(family_handle)
+            family = get_object_or_none(self.db_handle, "Family", family_handle)
+            if family is None:
+                continue
 
-            event = get_marriage_or_fallback(self.db_handle, family)
+            event = get_fallback_event(get_marriage_or_fallback, self.db_handle, family)
             if event:
                 self.add_event((event, person, relationship, "Family"), relative=True)
 
-            event = get_divorce_or_fallback(self.db_handle, family)
+            event = get_fallback_event(get_divorce_or_fallback, self.db_handle, family)
             if event:
                 self.add_event((event, person, relationship, "Family"), relative=True)
 
             if offspring > 1:
                 for child_ref in family.child_ref_list:
-                    self.add_relative(child_ref.ref, offspring=offspring - 1)
+                    self._add_referenced(
+                        self.add_relative, child_ref.ref, offspring=offspring - 1
+                    )
 
         if ancestors > 1:
-            if "father" in relationship or "mother" in relationship:
+            if "father" in relationship_en or "mother" in relationship_en:
                 for family_handle in person.parent_family_list:
-                    self.add_family(
-                        family_handle, include_children=False, ancestors=ancestors - 1
+                    self._add_referenced(
+                        self.add_family,
+                        family_handle,
+                        include_children=False,
+                        ancestors=ancestors - 1,
                     )
 
     def add_family(
@@ -420,9 +466,14 @@ class Timeline:
     ):
         """Add events for all family members to the timeline."""
         family = self.db_handle.get_family_from_handle(handle)
+        if family is None:
+            # the private proxy returns None for private families
+            raise HandleError(f"Handle {handle} not found")
         if anchor:
             for event_ref in family.event_ref_list:
-                event = self.db_handle.get_event_from_handle(event_ref.ref)
+                event = get_object_or_none(self.db_handle, "Event", event_ref.ref)
+                if event is None:
+                    continue
                 role = event_ref.get_role().xml_str()
                 self.add_event((event, anchor, "self", role))
             if events_only:
@@ -432,23 +483,29 @@ class Timeline:
                 family.father_handle
                 and family.father_handle != self.anchor_person.handle
             ):
-                self.add_relative(family.father_handle, ancestors=ancestors)
+                self._add_referenced(
+                    self.add_relative, family.father_handle, ancestors=ancestors
+                )
             if (
                 family.mother_handle
                 and family.mother_handle != self.anchor_person.handle
             ):
-                self.add_relative(family.mother_handle, ancestors=ancestors)
+                self._add_referenced(
+                    self.add_relative, family.mother_handle, ancestors=ancestors
+                )
             if include_children:
                 for child in family.child_ref_list:
                     if child.ref != self.anchor_person.handle:
-                        self.add_relative(child.ref, offspring=offspring)
+                        self._add_referenced(
+                            self.add_relative, child.ref, offspring=offspring
+                        )
         else:
             if family.father_handle:
-                self.add_person(family.father_handle)
+                self._add_referenced(self.add_person, family.father_handle)
             if family.mother_handle:
-                self.add_person(family.mother_handle)
+                self._add_referenced(self.add_person, family.mother_handle)
             for child in family.child_ref_list:
-                self.add_person(child.ref)
+                self._add_referenced(self.add_person, child.ref)
 
     def profile(self, page=0, pagesize=20):
         """Return a profile for the timeline."""
@@ -507,8 +564,6 @@ class Timeline:
                         if not age:
                             age = person_age
                     person["age"] = person_age
-            date_format = config.get("preferences.date-format")
-            self.locale.date_displayer.set_format(date_format)
             profile = {
                 "date": display_date(event.date, self.locale),
                 "description": event.description,
@@ -540,7 +595,7 @@ def prepare_events(args: Dict):
     return events
 
 
-class PersonTimelineQueryArgs(Schema):
+class PersonTimelineQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /people/<handle>/timeline."""
 
     ancestors = fields.Integer(
@@ -691,7 +746,9 @@ class PersonTimelineResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(PersonTimelineQueryArgs, location="query")
     def get(self, args: Dict, handle: str):
         """Get list of events in timeline for a person."""
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         events = prepare_events(args)
         relatives = []
         if "relatives" in args:
@@ -731,7 +788,7 @@ class PersonTimelineResource(ProtectedResource, GrampsJSONEncoder):
         return self.response(200, payload, args, total_items=len(timeline.timeline))
 
 
-class FamilyTimelineQueryArgs(Schema):
+class FamilyTimelineQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /families/<handle>/timeline."""
 
     dates = fields.Str(
@@ -823,7 +880,9 @@ class FamilyTimelineResource(ProtectedResource, GrampsJSONEncoder):
     @api_blueprint.arguments(FamilyTimelineQueryArgs, location="query")
     def get(self, args: Dict, handle: str):
         """Get list of events in timeline for a family."""
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         events = prepare_events(args)
         try:
             timeline = Timeline(
@@ -845,7 +904,7 @@ class FamilyTimelineResource(ProtectedResource, GrampsJSONEncoder):
         return self.response(200, payload, args, total_items=len(timeline.timeline))
 
 
-class TimelinePeopleQueryArgs(Schema):
+class TimelinePeopleQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /people/timeline."""
 
     anchor = fields.Str(
@@ -980,7 +1039,9 @@ class TimelinePeopleResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args: Dict):
         """Get consolidated list of events in timeline for a list of people."""
         db_handle = get_db_handle()
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         events = prepare_events(args)
         try:
             timeline = Timeline(
@@ -1002,7 +1063,7 @@ class TimelinePeopleResource(ProtectedResource, GrampsJSONEncoder):
             if "handles" in args:
                 handles = args["handles"]
             else:
-                handles = db_handle.get_person_handles(sort_handles=True, locale=locale)
+                handles = db_handle.get_person_handles()
 
             if "filter" in args or "rules" in args:
                 handles = apply_filter(db_handle, args, "Person", handles)
@@ -1022,7 +1083,7 @@ class TimelinePeopleResource(ProtectedResource, GrampsJSONEncoder):
         return self.response(200, payload, args, total_items=len(timeline.timeline))
 
 
-class TimelineFamiliesQueryArgs(Schema):
+class TimelineFamiliesQueryArgs(DateFormatQueryArgs):
     """Query arguments for GET /families/timeline."""
 
     dates = fields.Str(
@@ -1126,7 +1187,9 @@ class TimelineFamiliesResource(ProtectedResource, GrampsJSONEncoder):
     def get(self, args: Dict):
         """Get consolidated list of events in timeline for a list of families."""
         db_handle = get_db_handle()
-        locale = get_locale_for_language(args["locale"], default=True)
+        locale = get_locale_for_language(
+            args["locale"], default=True, date_format=args["date_format"]
+        )
         events = prepare_events(args)
         try:
             timeline = Timeline(
@@ -1144,7 +1207,7 @@ class TimelineFamiliesResource(ProtectedResource, GrampsJSONEncoder):
         if "handles" in args:
             handles = args["handles"]
         else:
-            handles = db_handle.get_family_handles(sort_handles=True, locale=locale)
+            handles = db_handle.get_family_handles()
 
         try:
             if "filter" in args or "rules" in args:

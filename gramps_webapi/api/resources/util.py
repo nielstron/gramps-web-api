@@ -27,9 +27,10 @@ import gzip
 import logging
 import os
 import re
+from functools import lru_cache
 from hashlib import sha256
 from http import HTTPStatus
-from typing import Any, Literal, Optional, Union, cast
+from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
 
 import gramps
 import gramps.gen.lib
@@ -68,7 +69,6 @@ from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.plug import BasePluginManager
 from gramps.gen.relationship import get_relationship_calculator
 from gramps.gen.soundex import soundex
-from gramps.gen.user import User
 from gramps.gen.utils.db import (
     get_birth_or_fallback,
     get_death_or_fallback,
@@ -77,6 +77,7 @@ from gramps.gen.utils.db import (
 )
 from gramps.gen.utils.grampslocale import GrampsLocale
 from gramps.gen.utils.id import create_id
+from gramps.gen.utils.location import get_location_list
 from gramps.gen.utils.place import conv_lat_lon
 
 from ...const import DISABLED_IMPORTERS, SEX_FEMALE, SEX_MALE, SEX_OTHER, SEX_UNKNOWN
@@ -84,9 +85,9 @@ from ...blog import ensure_publication_date
 from ...types import FilenameOrPath, Handle, TransactionJson
 from ..media import get_media_handler
 from ..util import (
+    ImportUser,
     UserTaskProgress,
     abort_with_message,
-    get_config,
     get_db_handle,
     get_tree_from_jwt,
 )
@@ -95,6 +96,40 @@ from .db_backend import SINGLE_TREE_DBAPI_CLASS_NAMES
 pd = PlaceDisplay()
 _ = glocale.translation.gettext
 _LOG = logging.getLogger(__name__)
+
+
+def get_object_or_none(
+    db_handle: DbReadBase, class_name: str, handle: Optional[str]
+) -> Optional[GrampsObject]:
+    """Get an object by handle, or None if it is missing or not available.
+
+    Databases raise `HandleError` for missing objects, while proxies and
+    `RestrictedDb` return None for objects they hide.
+    """
+    if not handle:
+        return None
+    try:
+        return db_handle.method("get_%s_from_handle", class_name)(handle)
+    except HandleError:
+        return None
+
+
+PersonOrFamily = TypeVar("PersonOrFamily", Person, Family)
+
+
+def get_fallback_event(
+    get_event: Callable[[DbReadBase, PersonOrFamily], Optional[Event]],
+    db_handle: DbReadBase,
+    obj: PersonOrFamily,
+) -> Optional[Event]:
+    """Call one of Gramps' `get_*_or_fallback` functions.
+
+    Return None instead of raising `HandleError` for a broken event reference.
+    """
+    try:
+        return get_event(db_handle, obj)
+    except HandleError:
+        return None
 
 
 def get_person_by_handle(db_handle: DbReadBase, handle: Handle) -> Union[Person, dict]:
@@ -614,7 +649,7 @@ def get_event_profile_for_object(
 
 
 def get_place_name_for_event(db_handle: DbReadBase, event: Event) -> str:
-    """Get place name for an event."""
+    """Get the name a place had at the date of an event."""
     place_handle = event.get_place_handle()
     if not place_handle:
         return ""
@@ -624,10 +659,9 @@ def get_place_name_for_event(db_handle: DbReadBase, event: Event) -> str:
         return ""
     if not place:
         return ""
-    place_name = place.get_name()
-    if not place_name:
-        return ""
-    return place_name.value
+    # as in Gramps' place display, the first entry is the place itself,
+    # named as it was at the event's date
+    return get_location_list(db_handle, place, event.get_date_object())[0][0]
 
 
 def get_event_profile_for_handle(
@@ -717,7 +751,7 @@ def get_marriage_profile(
     name_format: str | None = None,
 ) -> tuple[dict, Union[Event, None]]:
     """Return best available marriage information for a couple."""
-    event = get_marriage_or_fallback(db_handle, family)
+    event = get_fallback_event(get_marriage_or_fallback, db_handle, family)
     if event is None:
         return {}, None
     args = args or []
@@ -737,7 +771,7 @@ def get_divorce_profile(
     name_format: str | None = None,
 ) -> tuple[dict, Event | None]:
     """Return best available divorce information for a couple."""
-    event = get_divorce_or_fallback(db_handle, family)
+    event = get_fallback_event(get_divorce_or_fallback, db_handle, family)
     if event is None:
         return {}, None
     args = args or []
@@ -756,6 +790,14 @@ def _format_place_type(
     return locale.translation.sgettext(place_type.xml_str())
 
 
+def get_place_coordinates(place: Place) -> tuple[float | None, float | None]:
+    """Get a place's latitude and longitude as floats, or None if invalid."""
+    latitude, longitude = conv_lat_lon(place.lat, place.long, format="D.D8")
+    if latitude and longitude:
+        return float(latitude), float(longitude)
+    return None, None
+
+
 def get_place_profile_for_object(
     db_handle: DbReadBase,
     place: Place,
@@ -763,7 +805,7 @@ def get_place_profile_for_object(
     parent_places: bool = True,
 ) -> dict[str, Any]:
     """Get place profile given a Place."""
-    latitude, longitude = conv_lat_lon(place.lat, place.long, format="D.D8")
+    latitude, longitude = get_place_coordinates(place)
     profile = {
         "gramps_id": place.gramps_id,
         "type": _format_place_type(place.get_type(), locale=locale),
@@ -778,8 +820,8 @@ def get_place_profile_for_object(
             }
             for place_name in place.get_alternative_names()
         ],
-        "lat": float(latitude) if (latitude and longitude) else None,
-        "long": float(longitude) if (latitude and longitude) else None,
+        "lat": latitude,
+        "long": longitude,
     }
     if parent_places:
         parent_places_handles = []
@@ -1619,6 +1661,90 @@ def _validate_date(value: dict[str, Any], path: str) -> None:
         )
 
 
+def _gramps_class(class_name: str):
+    """Resolve a Gramps object class by name, or None.
+
+    `_class` is client-controlled, so this runs before the caches below: an
+    unknown name must not be memoized, or a client could grow a worker's
+    memory without bound by sending distinct invalid class names.
+    """
+    # `_class` is client-supplied and need not be a string: `getattr` would
+    # raise TypeError, which the endpoints do not catch (a 500 instead of 400)
+    if not isinstance(class_name, str):
+        return None
+    obj_cls = getattr(gramps.gen.lib, class_name, None)
+    # module attributes like `person` or `__path__` resolve but are not classes
+    if obj_cls is None or not hasattr(obj_cls, "get_schema"):
+        return None
+    return obj_cls
+
+
+def _computed_keys(class_name: str) -> frozenset[str]:
+    """Return keys a Gramps class computes as properties but does not store.
+
+    The object endpoints emit these when serializing (e.g. `Date.year`), so a
+    client echoing back an object it read sends them. They cannot be stored --
+    `set_object_state` would keep them in the instance `__dict__` as stray
+    attributes -- so normalization drops them instead.
+    """
+    if _gramps_class(class_name) is None:
+        return frozenset()
+    return _computed_keys_cached(class_name)
+
+
+@lru_cache(maxsize=None)
+def _computed_keys_cached(class_name: str) -> frozenset[str]:
+    """Compute `_computed_keys` for a name already known to be a class."""
+    obj_cls = _gramps_class(class_name)
+    # `__dict__` rather than the MRO on purpose: this mirrors what the encoder
+    # emits (`GrampsJSONEncoder.extract_object` also iterates the object's own
+    # class dict), so exactly the keys a read can produce are dropped. Anything
+    # else stays, to be rejected rather than silently discarded.
+    properties = {
+        key[2 + key.find("__") :] if key.startswith("_") else key
+        for key, value in obj_cls.__dict__.items()
+        if isinstance(value, property)
+    }
+    return frozenset(properties - _class_keys(class_name))
+
+
+def _class_keys(class_name: str) -> frozenset[str]:
+    """Return the keys a Gramps class defines in its dict representation.
+
+    Empty if the name is not a Gramps object class, so callers can skip the
+    check rather than reject.
+    """
+    if _gramps_class(class_name) is None:
+        return frozenset()
+    return _class_keys_cached(class_name)
+
+
+@lru_cache(maxsize=None)
+def _class_keys_cached(class_name: str) -> frozenset[str]:
+    """Compute `_class_keys` for a name already known to be a class."""
+    return frozenset(object_to_dict(_gramps_class(class_name)()))
+
+
+def _validate_keys(value: dict[str, Any], class_name: str, path: str) -> None:
+    """Reject keys that the class does not define.
+
+    The Gramps schemas do not set `additionalProperties`, so jsonschema accepts
+    unknown keys. Gramps deserializes by updating the instance `__dict__`, so
+    such a key would be committed to the database as a stray attribute that no
+    code reads and that breaks consumers iterating over the keys (e.g. the diff
+    used to restore a backup).
+    """
+    known_keys = _class_keys(class_name)
+    if not known_keys:
+        return
+    unknown_keys = sorted(key for key in value if key not in known_keys)
+    if unknown_keys:
+        names = ", ".join(repr(key) for key in unknown_keys)
+        if len(names) > MAX_VALIDATION_ERROR_LENGTH:
+            names = names[:MAX_VALIDATION_ERROR_LENGTH] + "..."
+        raise ValueError(f"{path}: unknown {class_name} keys: {names}")
+
+
 def _validate_embedded(value: Any, path: str = "$") -> None:
     """Check recursively that embedded ref and date objects are displayable.
 
@@ -1626,6 +1752,8 @@ def _validate_embedded(value: Any, path: str = "$") -> None:
     """
     if isinstance(value, dict):
         class_name = value.get("_class")
+        if isinstance(class_name, str):
+            _validate_keys(value, class_name, path)
         if class_name in REF_CLASSES and not value.get("ref"):
             raise ValueError(f"{path}: '{class_name}' requires a non-empty 'ref'")
         if class_name == "Date":
@@ -1640,7 +1768,8 @@ def _validate_embedded(value: Any, path: str = "$") -> None:
 def validate_object_dict(obj_dict: dict[str, Any]) -> None:
     """Validate a dict representation of a Gramps object vs. its schema.
 
-    Raises ValueError if the object does not conform to its schema.
+    Raises ValueError if the object does not conform to its schema, including
+    if it (or an embedded object) has a key the class does not define.
     """
     class_name = obj_dict.get("_class")
     obj_cls = (
@@ -1703,20 +1832,20 @@ def xml_to_locale(gramps_type_name: str, string: str) -> str:
 
 
 def _set_type_from_string(type_obj, string_value: str) -> None:
-    """Set a GrampsType from either an XML (English) or localized string.
+    """Set a GrampsType from either its XML string or its display string.
 
-    The frontend may send either English XML strings (e.g. "Birth") or
-    localized strings (e.g. "Geburt" in German), depending on the
-    ``valueNonLocal`` property of ``GrampsjsFormSelectType``.
+    Clients send the XML string (e.g. "Bas Mitzvah"), but some send the
+    display string, which differs for a few types (e.g. "Bat Mitzvah").
+    Display strings are in the server locale, which is always English.
 
-    This function first tries ``set_from_xml_str()`` which handles English
-    XML strings via ``_E2IMAP``. If the string is not recognized (i.e. falls
-    back to Custom), it tries ``set()`` which handles localized strings via
+    This function first tries ``set_from_xml_str()`` which handles XML
+    strings via ``_E2IMAP``. If the string is not recognized (i.e. falls
+    back to Custom), it tries ``set()`` which handles display strings via
     ``_S2IMAP``.
     """
     type_obj.set_from_xml_str(string_value)
     if type_obj.is_custom() and string_value not in type_obj._E2IMAP:
-        # set_from_xml_str didn't recognize it — try localized string
+        # set_from_xml_str didn't recognize it — try display string
         type_obj.set(string_value)
 
 
@@ -1730,13 +1859,18 @@ def _normalize_type_value(value: Any, type_class_name: str) -> Any:
     the supplied string.  Preserve already complete dictionaries, but resolve
     either string form through the Gramps type map.
     """
+    type_cls = getattr(gramps.gen.lib, type_class_name, None)
+    if type_cls is None:
+        # no such Gramps type, e.g. `type` on a Person: keep the value so
+        # validation rejects the key with a 400
+        return value
     if isinstance(value, dict):
         if "value" in value:
             return value
         value = value.get("string")
     if not isinstance(value, str):
         return value
-    obj = gramps.gen.lib.__dict__[type_class_name]()
+    obj = type_cls()
     _set_type_from_string(obj, value)
     return object_to_dict(obj)
 
@@ -1824,7 +1958,15 @@ def fix_object_dict(object_dict: dict, class_name: Optional[str] = None):
         relationship = object_dict.pop("relationship")
         object_dict.setdefault("type", relationship)
     d_out["_class"] = class_name
+    computed_keys = _computed_keys(class_name)
     for k, v in object_dict.items():
+        # the normalized class name wins: a nested `_class` from the payload
+        # must not override the one derived from the parent key
+        if k == "_class":
+            continue
+        # computed properties are emitted on read but cannot be stored
+        if k in computed_keys:
+            continue
         # convert type back to dict and translate type name
         if k in ["type", "place_type", "media_type", "frel", "mrel"] or (
             k == "name" and class_name == "StyledTextTag"
@@ -2106,15 +2248,6 @@ def filter_missing_files(objects: list[Media]) -> list[Media]:
     return [obj for obj in objects if obj.handle not in handles_existing]
 
 
-def get_missing_media_file_handles(
-    db_handle: DbReadBase, handles: list[str]
-) -> list[str]:
-    """Filter media handles returning only ones where the file is missing."""
-    objects = [db_handle.get_media_from_handle(handle) for handle in handles]
-    objects_missing = filter_missing_files(objects)
-    return [obj.handle for obj in objects_missing]
-
-
 def get_one_relationship(
     db_handle: DbReadBase,
     person1: Person,
@@ -2168,13 +2301,18 @@ def detect_gedcom_major_version(path: str) -> int:
     Returns:
         The major version number (e.g., 5 or 7). Returns 0 if not found.
 
-    This function parses the GEDCOM file header looking for the VERS tag
-    within the HEAD section. It uses latin-1 encoding which is compatible
-    with both GEDCOM 5.x (ANSEL) and GEDCOM 7.x (UTF-8) files.
+    This function parses the GEDCOM file header looking for the HEAD.GEDC.VERS
+    tag. Other VERS tags in the header, like the exporting software's version
+    in HEAD.SOUR.VERS, are ignored. It uses latin-1 encoding which is
+    compatible with both GEDCOM 5.x (ANSEL) and GEDCOM 7.x (UTF-8) files.
     """
     with open(path, encoding="latin-1") as f:
         in_head = False
-        for line in f:
+        in_gedc = False
+        for i, line in enumerate(f):
+            if i == 0:
+                # UTF-8 byte order mark, decoded as latin-1
+                line = line.removeprefix("\xef\xbb\xbf")
             parts = line.strip().split(maxsplit=2)
             if len(parts) < 2:
                 continue
@@ -2187,7 +2325,10 @@ def detect_gedcom_major_version(path: str) -> int:
                 elif in_head:
                     break
 
-            elif in_head and tag == "VERS" and len(parts) == 3:
+            elif level == "1":
+                in_gedc = in_head and tag == "GEDC"
+
+            elif in_gedc and level == "2" and tag == "VERS" and len(parts) == 3:
                 version = parts[2]
                 match = re.search(r"\d+", version)
                 gedcom_major_version = int(match.group()) if match else 0
@@ -2232,24 +2373,104 @@ def remove_mediapath_from_gramps_xml(file_name: FilenameOrPath) -> None:
             f.write(content_modified)
 
 
+MAX_IMPORT_REPORT_CHARS = 100_000
+
+
+def truncate_import_report(
+    messages: list[str], max_chars: int = MAX_IMPORT_REPORT_CHARS
+) -> list[str]:
+    """Truncate importer diagnostics to a size safe to keep in a task result.
+
+    The GEDCOM importer emits its whole report as a single message with one
+    line per problem, so its size is unbounded in the size of a bad input file
+    and would otherwise end up verbatim in the Celery result backend. The
+    report is truncated at line boundaries, keeping both ends: the beginning
+    carries the importer's summary line, the end the most consequential
+    findings - the GEDCOM importer only reports the records it had to
+    synthesise for missing references after all line-level problems. A
+    message counting the omitted lines takes the place of the middle.
+    """
+    if sum(len(message) for message in messages) <= max_chars:
+        return messages
+    # (message index, line) pairs, so kept lines can be regrouped by message
+    lines = [
+        (index, line)
+        for index, message in enumerate(messages)
+        for line in message.split("\n")
+    ]
+    budget = max_chars * 2 // 3
+    head_end = 0
+    while head_end < len(lines) and len(lines[head_end][1]) + 1 <= budget:
+        budget -= len(lines[head_end][1]) + 1
+        head_end += 1
+    # the tail gets the rest, including what the head left unused
+    budget += max_chars - max_chars * 2 // 3
+    tail_start = len(lines)
+    while tail_start > head_end and len(lines[tail_start - 1][1]) + 1 <= budget:
+        budget -= len(lines[tail_start - 1][1]) + 1
+        tail_start -= 1
+    omitted = tail_start - head_end
+    return [
+        *_group_lines(lines[:head_end]),
+        f"[Report truncated: {omitted} further lines omitted.]",
+        *_group_lines(lines[tail_start:]),
+    ]
+
+
+def _group_lines(lines: list[tuple[int, str]]) -> list[str]:
+    """Join consecutive lines from the same message back into one message."""
+    messages: list[str] = []
+    previous = None
+    for index, line in lines:
+        if index == previous:
+            messages[-1] += "\n" + line
+        else:
+            messages.append(line)
+            previous = index
+    return messages
+
+
+def _hide_dir(message: str, file_name: FilenameOrPath) -> str:
+    """Strip the directory of `file_name` from an importer's message.
+
+    Keeps the server's directory layout out of responses, consistent with
+    `ErrorRaisingMixin.hidden_dir` for Gramps' own importers.
+    """
+    return message.replace(os.path.dirname(str(file_name)) + os.sep, "")
+
+
 def run_import(
     db_handle: DbWriteBase,
     file_name: FilenameOrPath,
     extension: str,
     delete: bool = True,
     task: Optional[Task] = None,
-) -> None:
-    """Import a file."""
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> list[str]:
+    """Import a file.
+
+    Returns the importer's diagnostic messages, if it emitted any, truncated to
+    `MAX_IMPORT_REPORT_CHARS`. The GEDCOM 5.x importer reports every line it
+    could not parse this way, the GEDCOM 7 importer everything it left out.
+    Other importers generally return an empty list.
+
+    Gramps' own importers report progress to `task`; the GEDCOM 7 importer
+    calls `progress_cb` with the current and total number of steps instead.
+    """
     if extension.lower() == "ged" and detect_gedcom_major_version(str(file_name)) == 7:
         try:
-            gramps_gedcom7.import_gedcom(input_file=file_name, db=db_handle)
+            report = gramps_gedcom7.import_gedcom(
+                input_file=file_name, db=db_handle, progress=progress_cb
+            )
         except ValueError as e:
             # ValueError indicates invalid file format or encoding (e.g., not UTF-8)
-            abort_with_message(422, f"Invalid GEDCOM file: {e}")
+            abort_with_message(
+                422, f"Invalid GEDCOM file: {_hide_dir(str(e), file_name)}"
+            )
         except Exception as e:
             # Unexpected errors - log for debugging
             current_app.logger.exception("GEDCOM7 import failed with unexpected error")
-            abort_with_message(500, f"Import failed: {e}")
+            abort_with_message(500, f"Import failed: {_hide_dir(str(e), file_name)}")
         finally:
             if delete:
                 try:
@@ -2259,7 +2480,7 @@ def run_import(
                     current_app.logger.warning(
                         f"Failed to delete temporary file {file_name}: {e}"
                     )
-        return
+        return truncate_import_report(report.messages())
     if extension.lower() == "gramps":
         # Remove mediapath tag from Gramps XML files before import
         # This is necessary because the mediapath tag can cause import failures
@@ -2274,23 +2495,47 @@ def run_import(
     for plugin in plugin_manager.get_import_plugins():
         if extension == plugin.get_extension():
             import_function = plugin.get_import_function()
+            user: ImportUser | UserTaskProgress
             if task:
                 user = UserTaskProgress(task=task)
             else:
-                user = User()
-            result = import_function(db_handle, str(file_name), user)
-            if delete:
-                os.remove(file_name)
+                user = ImportUser()
+            user.hidden_dir = os.path.dirname(str(file_name))
+            user.error_messages = []
+            try:
+                result = import_function(db_handle, str(file_name), user)
+            finally:
+                if delete:
+                    try:
+                        os.remove(file_name)
+                    except OSError as e:
+                        # don't let cleanup failures mask the importer's error
+                        current_app.logger.warning(
+                            f"Failed to delete temporary file {file_name}: {e}"
+                        )
             if not result:
-                abort_with_message(500, "Import failed")
-            return
+                # The importers report unreadable input (corrupt file, invalid
+                # XML, unsupported version) via notify_error and an empty
+                # result, so this is the client's file, not a server fault.
+                abort_with_message(
+                    422, "\n\n".join(["Import failed", *user.error_messages])
+                )
+            return truncate_import_report(user.error_messages + user.info_messages)
+    return []
 
 
 def dry_run_import(
     file_name: FilenameOrPath,
     extension: str,
-) -> Optional[dict[str, int]]:
-    """Import a file into an in-memory database and returns object counts."""
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Optional[dict[str, Any]]:
+    """Import a file into an in-memory database.
+
+    Returns the resulting object counts plus the importer's diagnostic
+    messages under `messages`, so a dry run can show what the real import
+    would complain about before anything is written to the tree.
+    `progress_cb` is passed on to `run_import`.
+    """
     db_handle = make_database("sqlite")
     db_handle.load(":memory:")
     db_handle.set_feature("skip-import-additions", True)
@@ -2305,28 +2550,29 @@ def dry_run_import(
         config.get("preferences.rprefix"),
         config.get("preferences.nprefix"),
     )
-    run_import(
-        db_handle=db_handle, file_name=file_name, extension=extension, delete=False
-    )
-    result = {
-        "people": db_handle.get_number_of_people(),
-        "families": db_handle.get_number_of_families(),
-        "sources": db_handle.get_number_of_sources(),
-        "citations": db_handle.get_number_of_citations(),
-        "events": db_handle.get_number_of_events(),
-        "media": db_handle.get_number_of_media(),
-        "places": db_handle.get_number_of_places(),
-        "repositories": db_handle.get_number_of_repositories(),
-        "notes": db_handle.get_number_of_notes(),
-        "tags": db_handle.get_number_of_tags(),
-    }
-    db_handle.close()
-    return result
-
-
-def app_has_semantic_search() -> bool:
-    """Indicate whether the app supports semantic search."""
-    return bool(get_config("VECTOR_EMBEDDING_MODEL"))
+    try:
+        messages = run_import(
+            db_handle=db_handle,
+            file_name=file_name,
+            extension=extension,
+            delete=False,
+            progress_cb=progress_cb,
+        )
+        return {
+            "people": db_handle.get_number_of_people(),
+            "families": db_handle.get_number_of_families(),
+            "sources": db_handle.get_number_of_sources(),
+            "citations": db_handle.get_number_of_citations(),
+            "events": db_handle.get_number_of_events(),
+            "media": db_handle.get_number_of_media(),
+            "places": db_handle.get_number_of_places(),
+            "repositories": db_handle.get_number_of_repositories(),
+            "notes": db_handle.get_number_of_notes(),
+            "tags": db_handle.get_number_of_tags(),
+            "messages": messages,
+        }
+    finally:
+        db_handle.close()
 
 
 def normalize_etag(etag: str | None) -> str | None:

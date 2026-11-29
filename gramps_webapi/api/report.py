@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
-from pathlib import Path
+from contextlib import contextmanager
 from typing import Dict, Optional
 
 from flask import abort, current_app
@@ -49,6 +49,7 @@ from gramps.gen.plug.menu import (
     Option,
     PersonListOption,
     PersonOption,
+    PlaceListOption,
     StringOption,
     TextOption,
 )
@@ -59,8 +60,6 @@ from gramps.gen.plug.report import (
     CATEGORY_TEXT,
     CATEGORY_TREE,
 )
-from gramps.gen.utils.grampslocale import GrampsLocale
-from gramps.gen.utils.resourcepath import ResourcePath
 
 from ..const import MIME_TYPES, REPORT_DEFAULTS, REPORT_FILTERS
 from .util import abort_with_message
@@ -68,6 +67,22 @@ from .util import abort_with_message
 _ = glocale.translation.gettext
 
 _EXTENSION_MAP = {".gvpdf": ".pdf", ".gspdf": ".pdf"}
+
+
+@contextmanager
+def _preserve_date_format():
+    """Restore the date format of the default locale afterwards.
+
+    Gramps changes the format of the report locale's date displayer when
+    building the date format option and when running a report. For the
+    default language, this is shared with API code using the global locale.
+    """
+    date_displayer = glocale.date_displayer
+    date_format = date_displayer.format
+    try:
+        yield
+    finally:
+        date_displayer.set_format(date_format)
 
 
 def get_report_profile(
@@ -157,6 +172,7 @@ class ModifiedCommandLineReport(CommandLineReport):
     Avoids calling get_person_from_handle (individual database
     calls) on every person in the database."""
 
+    @_preserve_date_format()
     def __init__(self, *args, **kwargs):
         """Initialize report."""
         self._name_dict = {}
@@ -192,10 +208,11 @@ class ModifiedCommandLineReport(CommandLineReport):
 
             if isinstance(option, PersonOption):
                 name_dict = self._get_name_dict()
-                handles = self.database.get_person_handles(True)
                 id_list = [
-                    f"{name_dict[handle]['gramps_id']}\t{name_dict[handle]['name']}"
-                    for handle in handles
+                    f"{person['gramps_id']}\t{person['name']}"
+                    for person in sorted(
+                        name_dict.values(), key=lambda person: person["name"]
+                    )
                 ]
                 self.options_help[name].append(id_list)
             elif isinstance(option, FamilyOption):
@@ -269,6 +286,7 @@ class ModifiedCommandLineReport(CommandLineReport):
                 )
 
 
+@_preserve_date_format()
 def cl_report_new(
     database,
     name,
@@ -328,7 +346,11 @@ def cl_report_new(
     ):
         clr.option_class.handler.doc.set_css_filename(clr.css_filename)
     my_report = report_class(database, clr.option_class, User())
-    my_report.set_locale(language or GrampsLocale.DEFAULT_TRANSLATION_STR)
+    if language:
+        # Only reached for reports that have no "trans" option. Reports that do
+        # have one have already applied the language in their constructor, and
+        # setting it here would discard the option value chosen by the user.
+        my_report.set_locale(language)
     my_report.doc.init()
     my_report.begin_report()
     my_report.write_report()
@@ -346,8 +368,6 @@ def run_report(
     """Generate the report."""
     if "off" in report_options and report_options["off"] in REPORT_FILTERS:
         abort(422)
-    _resources = ResourcePath()
-    os.environ["GRAMPS_RESOURCES"] = str(Path(_resources.data_dir).parent)
     reload_custom_filters()
     plugin_manager = BasePluginManager.get_instance()
     for report_data in plugin_manager.get_reg_reports(gui=False):
@@ -356,6 +376,30 @@ def run_report(
                 abort(404)
             if "off" not in report_options:
                 report_options["off"] = REPORT_DEFAULTS[report_data.category]
+            module = plugin_manager.load_plugin(report_data)
+            option_class = getattr(module, report_data.optionclass)
+            report_class = getattr(module, report_data.reportclass)
+            try:
+                default_report = ModifiedCommandLineReport(
+                    db_handle,
+                    report_data.name,
+                    report_data.category,
+                    option_class,
+                    {},
+                    include_options_help=False,
+                )
+            except HandleError:
+                # HandleError can happen in particular on an empty database
+                # when there is no person yet
+                abort_with_message(422, "Report cannot be run on this tree")
+            validate_options(
+                db_handle,
+                report_id,
+                default_report,
+                report_options,
+                allow_file=allow_file,
+            )
+            # only after validation, so an invalid output format is a 422
             file_type = "." + report_options["off"]
             file_type = _EXTENSION_MAP.get(file_type) or file_type
             if file_type not in MIME_TYPES:
@@ -366,11 +410,18 @@ def run_report(
             os.makedirs(report_path, exist_ok=True)
             file_name = f"{uuid.uuid4()}{file_type}"
             report_options["of"] = os.path.join(report_path, file_name)
-            report_profile = get_report_profile(db_handle, plugin_manager, report_data)
-            validate_options(report_profile, report_options, allow_file=allow_file)
-            module = plugin_manager.load_plugin(report_data)
-            option_class = getattr(module, report_data.optionclass)
-            report_class = getattr(module, report_data.reportclass)
+            if (
+                language
+                and "trans" in default_report.options_dict
+                and language in glocale.get_language_dict().values()
+            ):
+                # Apply the language via the report's own localization option,
+                # which is evaluated in the report's constructor. Reports build
+                # locale-dependent objects there, so setting the locale
+                # afterwards is not enough. Languages the option does not accept
+                # are left to set_locale, which handles e.g. regional variants.
+                report_options["trans"] = language
+                language = None
             try:
                 cl_report_new(
                     db_handle,
@@ -398,34 +449,101 @@ def run_report(
     abort(404)
 
 
-def validate_options(report: Dict, report_options: Dict, allow_file: bool = False):
-    """Check validity of provided report options."""
-    if report["id"] == "familylines_graph":
+_MARGIN_OPTIONS = {"paperml", "papermr", "papermt", "papermb"}
+
+
+def validate_options(
+    db_handle: DbReadBase,
+    report_id: str,
+    report: ModifiedCommandLineReport,
+    report_options: Dict,
+    allow_file: bool = False,
+):
+    """Check validity of provided report options.
+
+    `report` must have been initialized with default options: the Gramps CLI
+    silently replaces values it cannot parse, so the raw strings have to be
+    checked before they are passed to it.
+    """
+    if report_id == "familylines_graph":
         if "gidlist" not in report_options or not report_options["gidlist"]:
-            abort(422)
-    for option in report_options:
-        if option not in report["options_dict"]:
-            abort(422)
-        if isinstance(report["options_help"][option][2], type([])):
-            option_list = []
-            for item in report["options_help"][option][2]:
-                # Some option specs include a comment part after a tab, e.g. to give
-                # the name of a family associated with a family ID. It's the part
-                # before the tab that's a valid value.
-                # Some tab-separated specs also have a colon before the tab.
-                option_list.append(item.split("\t")[0].rstrip(":"))
-            if report_options[option] not in option_list:
-                abort(422)
-            continue
-        if not isinstance(report_options[option], str):
+            abort_with_message(422, "Option gidlist is required")
+    menu = getattr(report.option_class, "menu", None)
+    menu_options = (
+        {name: menu.get_option_by_name(name) for name in menu.get_all_option_names()}
+        if menu
+        else {}
+    )
+    for name, value in report_options.items():
+        if name not in report.options_dict:
+            abort_with_message(422, f"Unknown report option {name}")
+        if not isinstance(value, str):
             abort_with_message(422, "Report options must be provided as strings")
-        if "A number" in report["options_help"][option][2]:
-            try:
-                float(report_options[option])
-            except ValueError:
-                abort_with_message(422, "Cannot convert option string to number")
-        if "Size in cm" in report["options_help"][option][2]:
-            try:
-                float(report_options[option])
-            except ValueError:
-                abort_with_message(422, "Cannot convert option string to number")
+        if name in menu_options:
+            _validate_menu_option(db_handle, name, menu_options[name], value)
+        else:
+            _validate_standard_option(name, report.options_help[name], value)
+
+
+def _has_gramps_id(db_handle: DbReadBase, obj_type: str, gramps_id: str) -> bool:
+    """Check that an object with this Gramps ID exists and is visible to the user.
+
+    Restricted databases (for users without permission to view private
+    records) don't implement the has_*_gramps_id methods, so use the getters.
+    """
+    return getattr(db_handle, f"get_{obj_type}_from_gramps_id")(gramps_id) is not None
+
+
+def _validate_menu_option(db_handle: DbReadBase, name: str, option, value: str):
+    """Check a value against the menu option of a report or docgen."""
+    if isinstance(option, NumberOption):
+        # the CLI converts to the type of the default value
+        number_type = int if isinstance(option.get_value(), int) else float
+        try:
+            number = number_type(value)
+        except ValueError:
+            abort_with_message(422, f"Option {name} must be a number")
+        if not option.get_min() <= number <= option.get_max():
+            abort_with_message(
+                422,
+                f"Option {name} must be between "
+                f"{option.get_min()} and {option.get_max()}",
+            )
+        return
+    if isinstance(option, BooleanOption):
+        valid = value in ("True", "False")
+    elif isinstance(option, EnumeratedListOption):
+        valid = value in [str(item) for item, _descr in option.get_items()]
+    elif isinstance(option, PersonOption):
+        valid = _has_gramps_id(db_handle, "person", value)
+    elif isinstance(option, FamilyOption):
+        valid = _has_gramps_id(db_handle, "family", value)
+    elif isinstance(option, NoteOption):
+        valid = _has_gramps_id(db_handle, "note", value)
+    elif isinstance(option, MediaOption):
+        valid = _has_gramps_id(db_handle, "media", value)
+    elif isinstance(option, PersonListOption):
+        valid = all(_has_gramps_id(db_handle, "person", gid) for gid in value.split())
+    elif isinstance(option, PlaceListOption):
+        valid = all(_has_gramps_id(db_handle, "place", gid) for gid in value.split())
+    else:
+        # free text
+        valid = True
+    if not valid:
+        abort_with_message(422, f"Invalid value for option {name}")
+
+
+def _validate_standard_option(name: str, option_help: list, value: str):
+    """Check a value for one of the options hard-coded into the Gramps CLI.
+
+    These have no menu option, so their help is the only spec available.
+    """
+    if name in _MARGIN_OPTIONS:
+        try:
+            float(value)
+        except ValueError:
+            abort_with_message(422, f"Option {name} must be a number")
+    elif isinstance(option_help[2], list):
+        # entries can have a description after a tab, e.g. "0\tPortrait"
+        if value not in [item.split("\t")[0] for item in option_help[2]]:
+            abort_with_message(422, f"Invalid value for option {name}")
