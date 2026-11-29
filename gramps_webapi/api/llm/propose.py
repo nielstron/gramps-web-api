@@ -637,7 +637,16 @@ def _effect(transaction: TransactionJson) -> list[tuple]:
     """What a transaction changes, apart from the last-changed timestamps."""
 
     def state(obj: dict[str, Any] | None) -> dict[str, Any] | None:
-        return None if obj is None else {k: v for k, v in obj.items() if k != "change"}
+        if obj is None:
+            return None
+        result = {k: v for k, v in obj.items() if k != "change"}
+        if isinstance(result.get("child_ref_list"), list):
+            # Child order is derived from births on every read and write, so a
+            # write that only re-sorts the stored order changes nothing.
+            result["child_ref_list"] = sorted(
+                result["child_ref_list"], key=lambda ref: str(ref.get("ref"))
+            )
+        return result
 
     effect = []
     for item in transaction:
