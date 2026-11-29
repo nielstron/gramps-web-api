@@ -92,6 +92,11 @@ from .resources.invitations import (
     UserInvitationsResource,
 )
 from .resources.living import LivingDatesResource, LivingResource
+from .resources.invite_links import (
+    JoinInviteLinkResource,
+    UserInviteLinkResource,
+    UserInviteLinksResource,
+)
 from .resources.magic_login import MagicLoginConsumeResource, MagicLoginResource
 from .resources.media import MediaObjectResource, MediaObjectsResource
 from .resources.merge import (
@@ -980,6 +985,19 @@ register_endpt(
     "accept_invitation",
     tags=["Users"],
 )
+register_endpt(
+    UserInviteLinksResource,
+    "/users/-/invite-links/",
+    "user_invite_links",
+    tags=["Users"],
+)
+register_endpt(
+    UserInviteLinkResource,
+    "/users/-/invite-links/<string:link_id>/",
+    "user_invite_link",
+    tags=["Users"],
+)
+register_endpt(JoinInviteLinkResource, "/users/-/join/", "join_invite_link", tags=["Users"])
 register_endpt(MagicLoginResource, "/token/magic/", "magic_login", tags=["Token"])
 register_endpt(
     MagicLoginConsumeResource,

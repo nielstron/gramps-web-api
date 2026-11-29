@@ -1300,6 +1300,26 @@ class UserInvitation(user_db.Model):  # type: ignore
     )
 
 
+class UserInviteLink(user_db.Model):  # type: ignore
+    """Shareable, revocable invitation links.
+
+    Only a hash of the link's secret is stored. Each use e-mails a regular
+    `UserInvitation` to the address the recipient entered.
+    """
+
+    __tablename__ = "user_invite_links"
+
+    id = mapped_column(sa.String(36), primary_key=True)
+    token_hash = mapped_column(sa.String(64), nullable=False, unique=True)
+    role = mapped_column(sa.Integer, nullable=False)
+    tree = mapped_column(sa.String, nullable=True, index=True)
+    max_uses = mapped_column(sa.Integer, nullable=False)
+    uses = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
+    expires_at = mapped_column(sa.DateTime, nullable=False)
+    created_at = mapped_column(sa.DateTime, nullable=False)
+    created_by = mapped_column(sa.String(36), nullable=True)
+
+
 class AccessToken(user_db.Model):  # type: ignore
     """Persistent user access token table class for sqlalchemy."""
 

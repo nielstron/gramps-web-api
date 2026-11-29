@@ -24,8 +24,11 @@ from marshmallow import (
     ValidationError,
     fields,
     validate,
+    pre_load,
     validates_schema,
 )
+
+from ...auth.const import ROLE_EDITOR, ROLE_GUEST
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -3773,4 +3776,58 @@ class VerifyResultSchema(_Base):
     )
     severity = fields.Str(
         metadata={"description": "Severity level: 'error' or 'warning'."},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Invitation links
+# ---------------------------------------------------------------------------
+
+
+class InviteLinkArgs(Schema):
+    """Create a shareable invitation link."""
+
+    role = fields.Integer(
+        required=True,
+        strict=True,
+        # Links can be forwarded, so they never grant owner or admin rights.
+        validate=validate.Range(min=ROLE_GUEST, max=ROLE_EDITOR),
+        metadata={"description": "Role of people who join (Guest to Editor)."},
+    )
+    tree = fields.String(
+        metadata={"description": "Tree to join; defaults to the owner's tree."},
+    )
+    max_uses = fields.Integer(
+        load_default=1,
+        strict=True,
+        validate=validate.Range(min=1, max=100),
+        metadata={"description": "How many people can join with the link."},
+    )
+    expires_in_days = fields.Integer(
+        load_default=7,
+        strict=True,
+        validate=validate.Range(min=1, max=30),
+        metadata={"description": "Number of days the link remains valid."},
+    )
+
+
+class JoinInviteLinkArgs(Schema):
+    """Request an invitation e-mail through a shareable link."""
+
+    @pre_load
+    def strip_email(self, data, **kwargs):
+        """Ignore spaces around the address, e.g. from phone autocompletion."""
+        if isinstance(data, dict) and isinstance(data.get("email"), str):
+            data = {**data, "email": data["email"].strip()}
+        return data
+
+    token = fields.String(
+        required=True,
+        validate=validate.Length(min=16, max=128),
+        metadata={"description": "Secret token from the invitation link."},
+    )
+    email = fields.Email(
+        required=True,
+        validate=validate.Length(max=254),
+        metadata={"description": "Address the personal invitation is sent to."},
     )
