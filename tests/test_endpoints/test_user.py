@@ -32,7 +32,7 @@ from flask_jwt_extended import create_access_token
 from gramps.cli.clidbman import CLIDbManager
 from gramps.gen.dbstate import DbState
 
-from gramps_webapi.api.resources.invitations import _match_invited_home_person
+from gramps_webapi.api.resources.invitations import _match_invited_person
 from gramps_webapi.api.tasks import send_email_invitation
 from gramps_webapi.app import create_app
 from gramps_webapi.auth import (
@@ -185,8 +185,8 @@ class TestUser(unittest.TestCase):
         token = task.call_args.kwargs["token"]
         invitation_header = {"Authorization": f"Bearer {token}"}
         with patch(
-            "gramps_webapi.api.resources.invitations._match_invited_home_person",
-            return_value="I0042",
+            "gramps_webapi.api.resources.invitations._match_invited_person",
+            return_value="handle0042",
         ) as match_home_person:
             response = self.client.post(
                 BASE_URL + "/users/-/invite/",
@@ -204,9 +204,13 @@ class TestUser(unittest.TestCase):
         assert details["full_name"] == "Invited Person"
         assert details["role"] == ROLE_MEMBER
         assert details["tree"] == self.tree
-        assert get_user_settings(str(get_guid("invited@example.com"))) == {
-            "homePerson": "I0042"
-        }
+        # the matched person becomes the account's linked person, which
+        # "view as" defaults to; no own choice is stored
+        assert get_user_settings(str(get_guid("invited@example.com"))) == {}
+        assert (
+            User.query.filter_by(name="invited@example.com").one().person_handle
+            == "handle0042"
+        )
         own_details = self.client.get(
             BASE_URL + "/users/-/",
             headers={"Authorization": f"Bearer {access_token}"},
@@ -253,7 +257,7 @@ class TestUser(unittest.TestCase):
         invitation = MagicMock(tree=self.tree, role=ROLE_MEMBER)
 
         assert (
-            _match_invited_home_person(
+            _match_invited_person(
                 invitation, "Person Missing From Tree", get_guid("user")
             )
             is None
@@ -354,6 +358,40 @@ class TestUser(unittest.TestCase):
             "homePersonDetails": details,
         }
         projection.assert_called_once()
+
+    def test_view_as_defaults_to_the_linked_person(self):
+        """`homePerson` ("view as") is the linked person until the user chooses."""
+        user_id = get_guid("owner")
+        url = BASE_URL + "/users/-/settings"
+        with patch(
+            "gramps_webapi.api.resources.user._linked_person_gramps_id",
+            return_value="I7",
+        ):
+            rv = self.client.get(url, headers=self._login_header())
+            assert rv.json == {
+                "homePerson": "I7",
+                "homePersonDefault": True,
+                "linkedPerson": "I7",
+            }
+            # the default is not stored, so it follows changes of the link
+            assert get_user_settings(user_id) == {}
+            rv = self.client.put(
+                url, headers=self._login_header(), json={"homePerson": "I9"}
+            )
+            assert rv.json == {"homePerson": "I9", "linkedPerson": "I7"}
+            # clearing the own choice goes back to the linked person
+            rv = self.client.put(
+                url, headers=self._login_header(), json={"homePerson": None}
+            )
+            assert rv.json["homePerson"] == "I7"
+            assert rv.json["homePersonDefault"] is True
+            assert "homePerson" not in get_user_settings(user_id)
+        # without a link there is no default
+        with patch(
+            "gramps_webapi.api.resources.user._linked_person_gramps_id",
+            return_value=None,
+        ):
+            assert self.client.get(url, headers=self._login_header()).json == {}
 
     def test_match_home_person_preserves_explicit_choices_and_other_settings(self):
         modify_user("user", fullname="Niels Mündler")

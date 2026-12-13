@@ -68,8 +68,12 @@ def _existing_email(email, tree):
     )
 
 
-def _match_invited_home_person(invitation, full_name, user_id):
-    """Match the submitted name exactly once, while accepting the invitation."""
+def _match_invited_person(invitation, full_name, user_id):
+    """Return the handle of the person the submitted name matches clearly.
+
+    Matched once, while accepting the invitation; the account is linked to
+    that person, who is also who the user views the tree as by default.
+    """
     if not invitation.tree:
         return None
     db = get_db_outside_request(
@@ -79,11 +83,15 @@ def _match_invited_home_person(invitation, full_name, user_id):
         user_id=str(user_id),
     )
     try:
-        return find_home_person(
+        gramps_id = find_home_person(
             full_name,
             db.iter_people(),
             view_private=PERM_VIEW_PRIVATE in PERMISSIONS[invitation.role],
         )
+        if not gramps_id:
+            return None
+        person = db.get_person_from_gramps_id(gramps_id)
+        return person.handle if person else None
     finally:
         close_db(db)
 
@@ -274,7 +282,7 @@ class UserAcceptInvitationResource(LimitedScopeProtectedResource):
                 409, "A user with this email already exists in this tree"
             )
         user_id = uuid.uuid4()
-        home_person = _match_invited_home_person(invitation, full_name, user_id)
+        person_handle = _match_invited_person(invitation, full_name, user_id)
         user = User(
             id=user_id,
             name=name,
@@ -283,7 +291,7 @@ class UserAcceptInvitationResource(LimitedScopeProtectedResource):
             role=invitation.role,
             tree=invitation.tree,
             pwhash=PASSWORD_DISABLED,
-            settings={"homePerson": home_person} if home_person else None,
+            person_handle=person_handle,
         )
         # Consume the current secret and create the account in one transaction.
         consumed = user_db.session.execute(

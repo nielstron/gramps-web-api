@@ -74,7 +74,18 @@ class SourceAuthorResource(ProtectedResource, SourceResourceHelper):
         if user is None:
             return jsonify(result)
         result.update(name=user.fullname or user.name, username=user.name)
-        person_id = (user.settings or {}).get("homePerson")
+        # the person the author's account is linked to; accounts not linked
+        # yet fall back to their former home person
+        person_id = None
+        if user.person_handle:
+            try:
+                linked = self.db_handle.get_person_from_handle(user.person_handle)
+            except HandleError:
+                linked = None
+            if linked is not None:
+                person_id = linked.gramps_id
+        if not person_id:
+            person_id = (user.settings or {}).get("homePerson")
         if person_id:
             try:
                 person = self.db_handle.get_person_from_gramps_id(person_id)

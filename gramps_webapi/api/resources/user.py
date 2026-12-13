@@ -35,6 +35,7 @@ from flask_jwt_extended import (
 )
 from flask_jwt_extended.exceptions import JWTExtendedException
 from jwt.exceptions import ExpiredSignatureError, PyJWTError
+from gramps.gen.errors import HandleError
 from marshmallow import Schema, validate
 from webargs import fields
 
@@ -53,6 +54,7 @@ from ...auth import (
     get_user_details,
     get_user_details_page,
     get_user_oidc_accounts,
+    get_person_link,
     get_user_settings,
     modify_user,
     set_user_settings,
@@ -333,13 +335,52 @@ class UserSettingsGetArgsSchema(Schema):
     include_home_person = fields.Boolean(load_default=False)
 
 
+def _linked_person_gramps_id(user_id: str) -> str | None:
+    """Return the Gramps ID of the person the user is linked to, if visible.
+
+    Only a link into the request's tree counts, and only while the person
+    exists and the user may see them.
+    """
+    tree, handle = get_person_link(str(user_id))
+    if not handle:
+        return None
+    if tree and tree != get_tree_from_jwt():
+        return None
+    try:
+        person = get_db_handle().get_person_from_handle(handle)
+    except HandleError:
+        return None
+    return person.gramps_id if person else None
+
+
+def effective_user_settings(user_id: str, settings: dict) -> dict:
+    """Add the linked person, and the "view as" person it defaults to.
+
+    `homePerson` is the person the user views the tree as. Without a choice of
+    their own it is the person their account is linked to, marked with
+    `homePersonDefault`, so the default follows changes of the link.
+    """
+    result = dict(settings)
+    linked = _linked_person_gramps_id(user_id)
+    if linked:
+        result["linkedPerson"] = linked
+    if not result.get("homePerson") and linked:
+        result["homePerson"] = linked
+        result["homePersonDefault"] = True
+    return result
+
+
 class UserSettingsResource(ProtectedResource):
     """Read and update settings for the authenticated user."""
 
     @api_blueprint.arguments(UserSettingsGetArgsSchema, location="query")
     def get(self, args):
-        """Get the current user's private settings."""
-        settings = get_user_settings(get_jwt_identity())
+        """Get the current user's private settings.
+
+        `homePerson` ("view as") defaults to the user's linked person.
+        """
+        user_id = get_jwt_identity()
+        settings = effective_user_settings(user_id, get_user_settings(user_id))
         if args["include_home_person"] and settings.get("homePerson"):
             # Imported lazily: the view module also registers API resources,
             # while this module is imported earlier during blueprint setup.
@@ -359,13 +400,16 @@ class UserSettingsResource(ProtectedResource):
         user_id = get_jwt_identity()
         current = get_user_settings(user_id)
         updated = {**current, **args}
+        if "homePerson" in args and not args["homePerson"]:
+            # no own choice: "view as" falls back to the linked person
+            updated.pop("homePerson")
         if "appearance" in args:
             updated["appearance"] = {
                 **current.get("appearance", {}),
                 **args["appearance"],
             }
         set_user_settings(user_id, updated)
-        return jsonify(updated)
+        return jsonify(effective_user_settings(user_id, updated))
 
 
 class UserMatchHomePersonResource(ProtectedResource):

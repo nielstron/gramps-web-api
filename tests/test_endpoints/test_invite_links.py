@@ -147,7 +147,7 @@ class TestInviteLinks(unittest.TestCase):
         assert get_user_details("new.person@example.com") is None
         header = {"Authorization": f"Bearer {invite.call_args.kwargs['token']}"}
         with patch(
-            "gramps_webapi.api.resources.invitations._match_invited_home_person",
+            "gramps_webapi.api.resources.invitations._match_invited_person",
             return_value=None,
         ):
             accepted = self.client.post(
