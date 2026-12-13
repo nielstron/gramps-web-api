@@ -75,6 +75,7 @@ from ...auth.const import (
     SCOPE_CREATE_OWNER,
     SCOPE_RESET_PW,
 )
+from ...auth.password_policy import password_policy_error
 from ...auth.passwords import PASSWORD_DISABLED
 from ...const import TREE_MULTI
 from ..auth import has_permissions, require_permissions
@@ -170,6 +171,13 @@ def abort_if_local_auth_disabled() -> None:
     """
     if is_local_auth_disabled():
         abort_with_message(405, "Local authentication is disabled")
+
+
+def abort_if_weak_password(password: str) -> None:
+    """Abort with 400 if a chosen password breaks the password policy."""
+    error = password_policy_error(password)
+    if error:
+        abort_with_message(400, error)
 
 
 class UserChangeBase(ProtectedResource):
@@ -542,6 +550,7 @@ class UserResource(UserChangeBase):
             if not args["password"]:
                 abort_with_message(400, "Empty password provided")
             abort_unless_lower_role(user_id)
+            abort_if_weak_password(args["password"])
 
         if "name_new" in args:
             new_name = args["name_new"].strip()
@@ -634,6 +643,7 @@ class UserResource(UserChangeBase):
             # only admins may be treeless, since a non-admin without a tree
             # could never obtain a token
             abort_with_message(422, "Tree is required")
+        abort_if_weak_password(args["password"])
         try:
             add_user(
                 name=user_name,
@@ -770,6 +780,7 @@ class UserRegisterResource(Resource):
             abort_with_message(422, "Not allowed in single-tree setup")
         if "tree" in args and not tree_exists(args["tree"]):
             abort_with_message(422, "Tree does not exist")
+        abort_if_weak_password(args["password"])
         try:
             add_user(
                 name=user_name,
@@ -841,6 +852,7 @@ class UserCreateOwnerResource(LimitedScopeProtectedResource):
             and args["tree"] != current_app.config["TREE"]
         ):
             abort_with_message(422, "Not allowed in single-tree setup")
+        abort_if_weak_password(args["password"])
         if claims[CLAIM_LIMITED_SCOPE] == SCOPE_CREATE_ADMIN:
             if get_number_users() > 0:
                 # there is already a user in the user DB
@@ -925,6 +937,7 @@ class UserChangePasswordResource(UserChangeBase):
         user_name, _ = self.prepare_edit(user_name)
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
+        abort_if_weak_password(args["new_password"])
         user_id = get_guid(user_name)
         if get_pwhash(user_name) == PASSWORD_DISABLED:
             # A passwordless account (e.g. from an invitation) has no old
@@ -1007,6 +1020,7 @@ class UserResetPasswordResource(LimitedScopeProtectedResource):
         abort_if_local_auth_disabled()
         if not args["new_password"]:
             abort_with_message(400, "Empty password provided")
+        abort_if_weak_password(args["new_password"])
         claims = get_jwt()
         if claims[CLAIM_LIMITED_SCOPE] != SCOPE_RESET_PW:
             # This is a wrong token!

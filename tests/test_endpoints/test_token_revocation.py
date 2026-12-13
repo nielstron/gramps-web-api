@@ -55,8 +55,8 @@ class TestTokenRevocation(unittest.TestCase):
         self.client = self.app.test_client()
         with self.app.app_context():
             user_db.create_all()
-            add_user(name="owner", password="123", role=ROLE_OWNER, tree=self.tree)
-            add_user(name="member", password="456", role=ROLE_MEMBER, tree=self.tree)
+            add_user(name="owner", password="123-long-enough", role=ROLE_OWNER, tree=self.tree)
+            add_user(name="member", password="456-long-enough", role=ROLE_MEMBER, tree=self.tree)
         self.ctx = self.app.test_request_context()
         self.ctx.push()
 
@@ -78,30 +78,30 @@ class TestTokenRevocation(unittest.TestCase):
         )
 
     def test_refresh_works_without_changes(self):
-        tokens = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 200)
 
     def test_own_password_change_ends_other_sessions(self):
-        tokens = self._login("member", "456")
-        other_session = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
+        other_session = self._login("member", "456-long-enough")
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {tokens['access_token']}"},
-            json={"old_password": "456", "new_password": "789"},
+            json={"old_password": "456-long-enough", "new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 201)
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 403)
         self.assertEqual(self._refresh(other_session["refresh_token"]).status_code, 403)
         # a new login with the new password gets a working refresh token
-        new_tokens = self._login("member", "789")
+        new_tokens = self._login("member", "789-long-enough")
         self.assertEqual(self._refresh(new_tokens["refresh_token"]).status_code, 200)
 
     def test_own_password_change_keeps_this_session(self):
-        tokens = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {tokens['access_token']}"},
-            json={"old_password": "456", "new_password": "789"},
+            json={"old_password": "456-long-enough", "new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 201)
         # the response carries a new token pair for the session that changed it
@@ -114,12 +114,12 @@ class TestTokenRevocation(unittest.TestCase):
         self.assertEqual(rv.json["name"], "member")
 
     def test_changing_another_users_password_returns_no_tokens(self):
-        owner_tokens = self._login("owner", "123")
-        member_tokens = self._login("member", "456")
+        owner_tokens = self._login("owner", "123-long-enough")
+        member_tokens = self._login("member", "456-long-enough")
         rv = self.client.post(
             BASE_URL + "/users/member/password/change",
             headers={"Authorization": f"Bearer {owner_tokens['access_token']}"},
-            json={"old_password": "456", "new_password": "789"},
+            json={"old_password": "456-long-enough", "new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 201)
         self.assertNotIn("refresh_token", rv.json or {})
@@ -128,14 +128,14 @@ class TestTokenRevocation(unittest.TestCase):
 
     def test_password_set_elsewhere_ends_sessions(self):
         # the reset-password flow and any future admin path go through modify_user
-        tokens = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
         with self.app.app_context():
-            modify_user(name="member", password="789")
+            modify_user(name="member", password="789-long-enough")
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 403)
 
     def test_disabling_ends_sessions(self):
-        member_tokens = self._login("member", "456")
-        owner_tokens = self._login("owner", "123")
+        member_tokens = self._login("member", "456-long-enough")
+        owner_tokens = self._login("owner", "123-long-enough")
         rv = self.client.put(
             BASE_URL + "/users/member/",
             headers={"Authorization": f"Bearer {owner_tokens['access_token']}"},
@@ -145,25 +145,25 @@ class TestTokenRevocation(unittest.TestCase):
         self.assertEqual(self._refresh(member_tokens["refresh_token"]).status_code, 403)
 
     def test_enabling_again_does_not_revive_old_sessions(self):
-        tokens = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
         with self.app.app_context():
             modify_user(name="member", role=ROLE_DISABLED)
             modify_user(name="member", role=ROLE_MEMBER)
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 403)
-        new_tokens = self._login("member", "456")
+        new_tokens = self._login("member", "456-long-enough")
         self.assertEqual(self._refresh(new_tokens["refresh_token"]).status_code, 200)
 
     def test_other_changes_keep_sessions(self):
-        tokens = self._login("member", "456")
+        tokens = self._login("member", "456-long-enough")
         with self.app.app_context():
             modify_user(name="member", email="member@example.com", fullname="M")
             modify_user(name="member", role=ROLE_OWNER)
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 200)
 
     def test_password_change_keeps_other_users_sessions(self):
-        tokens = self._login("owner", "123")
+        tokens = self._login("owner", "123-long-enough")
         with self.app.app_context():
-            modify_user(name="member", password="789")
+            modify_user(name="member", password="789-long-enough")
         self.assertEqual(self._refresh(tokens["refresh_token"]).status_code, 200)
 
     def test_refresh_token_without_version_claim(self):
@@ -174,5 +174,5 @@ class TestTokenRevocation(unittest.TestCase):
             old_token = create_refresh_token(identity=str(user_id))
         self.assertEqual(self._refresh(old_token).status_code, 200)
         with self.app.app_context():
-            modify_user(name="member", password="789")
+            modify_user(name="member", password="789-long-enough")
         self.assertEqual(self._refresh(old_token).status_code, 403)

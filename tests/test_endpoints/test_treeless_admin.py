@@ -54,14 +54,14 @@ class TestTreelessAdmin(unittest.TestCase):
             # the state the onboarding dialog leaves behind: admin, no tree
             add_user(
                 name="admin",
-                password="123",
+                password="123-long-enough",
                 email="admin@example.com",
                 role=ROLE_ADMIN,
                 tree=None,
             )
             add_user(
                 name="owner",
-                password="123",
+                password="123-long-enough",
                 email="owner@example.com",
                 role=ROLE_OWNER,
                 tree=self.tree,
@@ -75,7 +75,7 @@ class TestTreelessAdmin(unittest.TestCase):
 
     def _login(self, username):
         return self.client.post(
-            BASE_URL + "/token/", json={"username": username, "password": "123"}
+            BASE_URL + "/token/", json={"username": username, "password": "123-long-enough"}
         )
 
     def _token(self, username):
@@ -110,7 +110,7 @@ class TestTreelessAdmin(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="stray",
-                password="123",
+                password="123-long-enough",
                 email="stray@example.com",
                 role=ROLE_OWNER,
                 tree=None,
@@ -173,7 +173,7 @@ class TestTreelessAdmin(unittest.TestCase):
             json={
                 "email": "newbie@example.com",
                 "full_name": "New Bie",
-                "password": "123",
+                "password": "123-long-enough",
                 "role": ROLE_OWNER,
             },
         )
@@ -184,7 +184,7 @@ class TestTreelessAdmin(unittest.TestCase):
             json={
                 "email": "newbie@example.com",
                 "full_name": "New Bie",
-                "password": "123",
+                "password": "123-long-enough",
                 "role": ROLE_OWNER,
                 "tree": self.tree,
             },
@@ -197,7 +197,7 @@ class TestTreelessAdmin(unittest.TestCase):
             # "" and NULL are both "no tree", as in fill_tree()
             add_user(
                 name="empty",
-                password="123",
+                password="123-long-enough",
                 email="empty@example.com",
                 role=ROLE_ADMIN,
                 tree="",

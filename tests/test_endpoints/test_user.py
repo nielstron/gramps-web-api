@@ -91,35 +91,35 @@ class TestUser(unittest.TestCase):
             user_db.create_all()
             add_user(
                 name="user",
-                password="123",
+                password="123-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
             )
             add_user(
                 name="user2",
-                password="123",
+                password="123-long-enough",
                 email="test2@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree2,
             )
             add_user(
                 name="owner",
-                password="123",
+                password="123-long-enough",
                 email="owner@example.com",
                 role=ROLE_OWNER,
                 tree=self.tree,
             )
             add_user(
                 name="owner2",
-                password="123",
+                password="123-long-enough",
                 email="owner2@example.com",
                 role=ROLE_OWNER,
                 tree=self.tree2,
             )
             add_user(
                 name="admin",
-                password="123",
+                password="123-long-enough",
                 email="admin@example.com",
                 role=ROLE_ADMIN,
                 tree=self.tree,
@@ -134,7 +134,7 @@ class TestUser(unittest.TestCase):
 
     def test_change_password_wrong_method(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
@@ -159,7 +159,7 @@ class TestUser(unittest.TestCase):
     def test_invite_with_registration_disabled(self):
         self.app.config["REGISTRATION_DISABLED"] = True
         login = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         header = {"Authorization": f"Bearer {login.json['access_token']}"}
         with patch("gramps_webapi.api.resources.invitations.run_task") as task:
@@ -175,7 +175,7 @@ class TestUser(unittest.TestCase):
                 json={
                     "email": "public@example.com",
                     "full_name": "Public",
-                    "password": "123",
+                    "password": "123-long-enough",
                     "tree": self.tree,
                 },
             ).status_code
@@ -214,7 +214,7 @@ class TestUser(unittest.TestCase):
         assert (
             self.client.post(
                 BASE_URL + "/token/",
-                json={"username": "invited@example.com", "password": "anything"},
+                json={"username": "invited@example.com", "password": "anything-long-enough"},
             ).status_code
             == 403
         )
@@ -306,7 +306,7 @@ class TestUser(unittest.TestCase):
 
     def _login_header(self, name="owner"):
         response = self.client.post(
-            BASE_URL + "/token/", json={"username": name, "password": "123"}
+            BASE_URL + "/token/", json={"username": name, "password": "123-long-enough"}
         )
         return {"Authorization": f"Bearer {response.json['access_token']}"}
 
@@ -413,7 +413,7 @@ class TestUser(unittest.TestCase):
         for name, role in (("owner_nopw", ROLE_OWNER), ("member_nopw", ROLE_MEMBER)):
             add_user(
                 name=name,
-                password="unused",
+                password="unused-long-enough",
                 email=f"{name}@example.com",
                 role=role,
                 tree=self.tree,
@@ -494,7 +494,7 @@ class TestUser(unittest.TestCase):
             self.client.post(
                 BASE_URL + "/users/-/password/reset/",
                 headers=token_header,
-                json={"new_password": "123"},
+                json={"new_password": "123-long-enough"},
             ).status_code
             == 403
         )
@@ -612,10 +612,10 @@ class TestUser(unittest.TestCase):
 
     def test_user_settings_are_private_to_the_authenticated_user(self):
         user_token = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         ).json["access_token"]
         other_token = self.client.post(
-            BASE_URL + "/token/", json={"username": "user2", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user2", "password": "123-long-enough"}
         ).json["access_token"]
         user_header = {"Authorization": f"Bearer {user_token}"}
         other_header = {"Authorization": f"Bearer {other_token}"}
@@ -682,71 +682,71 @@ class TestUser(unittest.TestCase):
     def test_change_password_no_token(self):
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 401
 
     def test_change_password_wrong_old_pw(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
-            json={"old_password": "012", "new_password": "456"},
+            json={"old_password": "012-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 403
 
     def test_change_password_empty(self):
         """Test that empty passwords are rejected."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
-            json={"old_password": "123", "new_password": ""},
+            json={"old_password": "123-long-enough", "new_password": ""},
         )
         assert rv.status_code == 400
         # Verify the old password still works
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
 
     def test_change_password(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 201
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 403
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "456"}
+            BASE_URL + "/token/", json={"username": "user", "password": "456-long-enough"}
         )
         assert rv.status_code == 200
 
     def test_change_other_user_password(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -754,45 +754,45 @@ class TestUser(unittest.TestCase):
         rv = self.client.post(
             BASE_URL + "/users/owner/password/change",
             headers={"Authorization": f"Bearer {token_user}"},
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 403
         # owner can change user's PW
         rv = self.client.post(
             BASE_URL + "/users/user/password/change",
             headers={"Authorization": f"Bearer {token_owner}"},
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 201
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 403
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "456"}
+            BASE_URL + "/token/", json={"username": "user", "password": "456-long-enough"}
         )
         assert rv.status_code == 200
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
 
     def test_change_password_twice(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 201
         rv = self.client.post(
             BASE_URL + "/users/-/password/change",
             headers={"Authorization": f"Bearer {token}"},
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 403
 
@@ -814,7 +814,7 @@ class TestUser(unittest.TestCase):
 
     def test_reset_password_trigger_no_email(self):
         with self.app.app_context():
-            add_user(name="noemail", password="123", role=ROLE_MEMBER, tree=self.tree)
+            add_user(name="noemail", password="123-long-enough", role=ROLE_MEMBER, tree=self.tree)
         with patch("gramps_webapi.api.util.smtplib.SMTP_SSL") as mock_smtp:
             rv = self.client.post(BASE_URL + "/users/noemail/password/reset/trigger/")
             assert rv.status_code == 201
@@ -848,7 +848,7 @@ class TestUser(unittest.TestCase):
         # try without token!
         rv = self.client.post(
             BASE_URL + "/users/-/password/reset/",
-            json={"new_password": "789"},
+            json={"new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 401)
         # try empty PW!
@@ -862,35 +862,35 @@ class TestUser(unittest.TestCase):
         rv = self.client.post(
             BASE_URL + "/users/-/password/reset/",
             headers={"Authorization": f"Bearer {token}"},
-            json={"new_password": "789"},
+            json={"new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 201)
         # try again with the same token!
         rv = self.client.post(
             BASE_URL + "/users/-/password/reset/",
             headers={"Authorization": f"Bearer {token}"},
-            json={"new_password": "789"},
+            json={"new_password": "789-long-enough"},
         )
         self.assertEqual(rv.status_code, 409)
         # old password doesn't work anymore
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 403
         # new password works!
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "789"}
+            BASE_URL + "/token/", json={"username": "user", "password": "789-long-enough"}
         )
         assert rv.status_code == 200
 
     def test_show_user(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -944,7 +944,7 @@ class TestUser(unittest.TestCase):
         # admin can view other tree
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -967,12 +967,12 @@ class TestUser(unittest.TestCase):
 
     def test_show_users(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -999,7 +999,7 @@ class TestUser(unittest.TestCase):
             target = user_db.session.query(User).filter_by(name="user").scalar()
             target_id = str(target.id)
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         token_owner = rv.json["access_token"]
         rv = self.client.get(
@@ -1013,7 +1013,7 @@ class TestUser(unittest.TestCase):
     def test_show_users_filter_by_unknown_user_id(self):
         """GET /api/users/?user_id=<nonexistent> returns empty list."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         token_owner = rv.json["access_token"]
         rv = self.client.get(
@@ -1026,7 +1026,7 @@ class TestUser(unittest.TestCase):
     def test_show_users_filter_by_invalid_user_id_returns_422(self):
         """GET /api/users/?user_id=<invalid> is rejected by UUID validation."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         token_owner = rv.json["access_token"]
         rv = self.client.get(
@@ -1043,7 +1043,7 @@ class TestUser(unittest.TestCase):
             )
             other_id = str(other_tree_user.id)
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         token_owner = rv.json["access_token"]
         rv = self.client.get(
@@ -1054,7 +1054,7 @@ class TestUser(unittest.TestCase):
         # user2 belongs to tree2; owner of tree1 must not see them
         assert rv.json == []
 
-    def _get_token(self, username, password="123"):
+    def _get_token(self, username, password="123-long-enough"):
         """Return an access token for the given user."""
         rv = self.client.post(
             BASE_URL + "/token/", json={"username": username, "password": password}
@@ -1233,12 +1233,12 @@ class TestUser(unittest.TestCase):
 
     def test_edit_user(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1301,7 +1301,7 @@ class TestUser(unittest.TestCase):
     def test_edit_user_shared_email(self):
         """Two accounts may share an e-mail address, e.g. a family mailbox."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1322,7 +1322,7 @@ class TestUser(unittest.TestCase):
     def test_edit_own_user_shared_email(self):
         """A user may set their own address to one another account uses."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
@@ -1341,13 +1341,13 @@ class TestUser(unittest.TestCase):
 
     def test_add_user(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1359,7 +1359,7 @@ class TestUser(unittest.TestCase):
                 "email": "new@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "My Name",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 403
@@ -1382,7 +1382,7 @@ class TestUser(unittest.TestCase):
                 "email": "new@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "New Name",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 409
@@ -1395,7 +1395,7 @@ class TestUser(unittest.TestCase):
                 "email": "new@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "New Name",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 201
@@ -1418,14 +1418,14 @@ class TestUser(unittest.TestCase):
         )
         # check token for new user
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "new_user", "password": "abc"}
+            BASE_URL + "/token/", json={"username": "new_user", "password": "abc-long-enough"}
         )
         assert rv.status_code == 200
 
     def test_add_user_shared_email(self):
         """A new account may use an address another account already has."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1436,7 +1436,7 @@ class TestUser(unittest.TestCase):
                 "email": "owner@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "New Name",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 201
@@ -1444,7 +1444,7 @@ class TestUser(unittest.TestCase):
     def test_bulk_add_users(self):
         """Bulk creation shares addresses, and reports a name clash as 409."""
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1496,7 +1496,7 @@ class TestUser(unittest.TestCase):
                     "email": "new_2@example.com",
                     "role": ROLE_OWNER,
                     "full_name": "My Name",
-                    "password": "abc",
+                    "password": "abc-long-enough",
                     "tree": self.tree,
                 },
             )
@@ -1507,7 +1507,7 @@ class TestUser(unittest.TestCase):
                 json={
                     "email": "new_2@example.com",
                     "full_name": "My Name",
-                    "password": "abc",
+                    "password": "abc-long-enough",
                 },
             )
             # missing password
@@ -1526,7 +1526,7 @@ class TestUser(unittest.TestCase):
                 json={
                     "email": "new_2@example.com",
                     "full_name": "New Name",
-                    "password": "abc",
+                    "password": "abc-long-enough",
                     "tree": self.tree,
                 },
             )
@@ -1538,7 +1538,7 @@ class TestUser(unittest.TestCase):
                 json={
                     "email": "new_2@example.com",
                     "full_name": "New Name",
-                    "password": "abc",
+                    "password": "abc-long-enough",
                     "tree": self.tree,
                 },
             )
@@ -1546,7 +1546,7 @@ class TestUser(unittest.TestCase):
             # get owner token
             rv = self.client.post(
                 BASE_URL + "/token/",
-                json={"username": "owner", "password": "123"},
+                json={"username": "owner", "password": "123-long-enough"},
             )
             assert rv.status_code == 200
             token_owner = rv.json["access_token"]
@@ -1568,7 +1568,7 @@ class TestUser(unittest.TestCase):
             )
             # new user cannot get token
             rv = self.client.post(
-                BASE_URL + "/token/", json={"username": "new_user_2", "password": "abc"}
+                BASE_URL + "/token/", json={"username": "new_user_2", "password": "abc-long-enough"}
             )
             assert rv.status_code == 403
 
@@ -1576,7 +1576,7 @@ class TestUser(unittest.TestCase):
         body = {
             "email": "new_4@example.com",
             "full_name": "New Name",
-            "password": "abc",
+            "password": "abc-long-enough",
             "tree": self.tree,
         }
         body_without_tree = {k: v for k, v in body.items() if k != "tree"}
@@ -1652,7 +1652,7 @@ class TestUser(unittest.TestCase):
             json={
                 "email": "new_5@example.com",
                 "full_name": "New Name",
-                "password": "abc",
+                "password": "abc-long-enough",
                 "tree": tree,
             },
         )
@@ -1660,7 +1660,7 @@ class TestUser(unittest.TestCase):
 
     def test_add_user_local_auth_disabled(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "owner", "password": "123"}
+            BASE_URL + "/token/", json={"username": "owner", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         header = {"Authorization": f"Bearer {rv.json['access_token']}"}
@@ -1668,7 +1668,7 @@ class TestUser(unittest.TestCase):
             "email": "new_5@example.com",
             "role": ROLE_MEMBER,
             "full_name": "My Name",
-            "password": "abc",
+            "password": "abc-long-enough",
         }
         with self.app.app_context():
             number_users = get_number_users()
@@ -1692,11 +1692,11 @@ class TestUser(unittest.TestCase):
 
     def test_change_password_local_auth_disabled(self):
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         header = {"Authorization": f"Bearer {rv.json['access_token']}"}
-        body = {"old_password": "123", "new_password": "456"}
+        body = {"old_password": "123-long-enough", "new_password": "456-long-enough"}
         with patch.dict(
             self.app.config, {"OIDC_ENABLED": True, "OIDC_DISABLE_LOCAL_AUTH": True}
         ):
@@ -1706,7 +1706,7 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 405
         # the password is unchanged
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         # the setting has no effect while OIDC is disabled
@@ -1744,13 +1744,13 @@ class TestUser(unittest.TestCase):
                 rv = self.client.post(
                     BASE_URL + "/users/-/password/reset/",
                     headers=header,
-                    json={"new_password": "789"},
+                    json={"new_password": "789-long-enough"},
                 )
                 assert rv.status_code == 405
             mock_smtp.assert_not_called()
             # the password is unchanged
             rv = self.client.post(
-                BASE_URL + "/token/", json={"username": "user", "password": "123"}
+                BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
             )
             assert rv.status_code == 200
             # the setting has no effect while OIDC is disabled
@@ -1764,7 +1764,7 @@ class TestUser(unittest.TestCase):
                 rv = self.client.post(
                     BASE_URL + "/users/-/password/reset/",
                     headers=header,
-                    json={"new_password": "789"},
+                    json={"new_password": "789-long-enough"},
                 )
                 assert rv.status_code == 201
 
@@ -1777,7 +1777,7 @@ class TestUser(unittest.TestCase):
                 json={
                     "email": "new_3@example.com",
                     "full_name": "New Name",
-                    "password": "abc",
+                    "password": "abc-long-enough",
                     "tree": self.tree,
                 },
             )
@@ -1807,7 +1807,7 @@ class TestUser(unittest.TestCase):
             # get owner token
             rv = self.client.post(
                 BASE_URL + "/token/",
-                json={"username": "owner", "password": "123"},
+                json={"username": "owner", "password": "123-long-enough"},
             )
             assert rv.status_code == 200
             token_owner = rv.json["access_token"]
@@ -1840,14 +1840,14 @@ class TestUser(unittest.TestCase):
     def test_delete_user(self):
         # get user token
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         # get owner token
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -1859,7 +1859,7 @@ class TestUser(unittest.TestCase):
                 "email": "to_delete@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "To Delete",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 201
@@ -1870,7 +1870,7 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 200
         # check token for new user
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user_to_delete", "password": "abc"}
+            BASE_URL + "/token/", json={"username": "user_to_delete", "password": "abc-long-enough"}
         )
         assert rv.status_code == 200
         # user cannot delete user
@@ -1893,28 +1893,28 @@ class TestUser(unittest.TestCase):
         assert rv.status_code == 404
         # check user can't get token
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user_to_delete", "password": "abc"}
+            BASE_URL + "/token/", json={"username": "user_to_delete", "password": "abc-long-enough"}
         )
         assert rv.status_code == 403
 
     def test_change_user_role(self):
         # get user token
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "user", "password": "123"}
+            BASE_URL + "/token/", json={"username": "user", "password": "123-long-enough"}
         )
         assert rv.status_code == 200
         token_user = rv.json["access_token"]
         # get owner token
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
         # get admin token
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -1926,14 +1926,14 @@ class TestUser(unittest.TestCase):
                 "email": "change_role@example.com",
                 "role": ROLE_MEMBER,
                 "full_name": "Change Role",
-                "password": "abc",
+                "password": "abc-long-enough",
             },
         )
         assert rv.status_code == 201
         # get token for new user
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "user_change_role", "password": "abc"},
+            json={"username": "user_change_role", "password": "abc-long-enough"},
         )
         assert rv.status_code == 200
         token_new_user = rv.json["access_token"]
@@ -1968,7 +1968,7 @@ class TestUser(unittest.TestCase):
         # admin can
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -1984,7 +1984,7 @@ class TestUser(unittest.TestCase):
         # tree2 only has "owner2" with role owner or higher
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner2", "password": "123"},
+            json={"username": "owner2", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner2 = rv.json["access_token"]
@@ -2002,7 +2002,7 @@ class TestUser(unittest.TestCase):
         # "admin" with role owner or higher)
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -2028,7 +2028,7 @@ class TestUser(unittest.TestCase):
         """A site admin may downgrade the only owner of another tree."""
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -2046,7 +2046,7 @@ class TestUser(unittest.TestCase):
         # tree2 only has "owner2" with role owner or higher
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner2", "password": "123"},
+            json={"username": "owner2", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner2 = rv.json["access_token"]
@@ -2063,7 +2063,7 @@ class TestUser(unittest.TestCase):
         """A site admin may delete the only owner of another tree."""
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -2080,7 +2080,7 @@ class TestUser(unittest.TestCase):
         # self.tree has both "owner" and "admin" with role owner or higher
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -2096,7 +2096,7 @@ class TestUser(unittest.TestCase):
         # "owner" and "admin" both belong to self.tree
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -2115,7 +2115,7 @@ class TestUser(unittest.TestCase):
         rv = self.client.post(
             BASE_URL + "/users/admin/password/change",
             headers=headers,
-            json={"old_password": "123", "new_password": "456"},
+            json={"old_password": "123-long-enough", "new_password": "456-long-enough"},
         )
         assert rv.status_code == 403
         rv = self.client.delete(BASE_URL + "/users/admin/", headers=headers)
@@ -2127,10 +2127,10 @@ class TestUser(unittest.TestCase):
     def test_edit_by_unknown_caller_forbidden(self):
         """A caller whose own user cannot be found is refused, not let through."""
         with self.app.app_context():
-            add_user(name="owner3", password="123", role=ROLE_OWNER, tree=self.tree)
+            add_user(name="owner3", password="123-long-enough", role=ROLE_OWNER, tree=self.tree)
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner3", "password": "123"},
+            json={"username": "owner3", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -2147,10 +2147,10 @@ class TestUser(unittest.TestCase):
     def test_edit_equal_role_allowed(self):
         """An owner may edit and delete another owner of their tree."""
         with self.app.app_context():
-            add_user(name="owner3", password="123", role=ROLE_OWNER, tree=self.tree)
+            add_user(name="owner3", password="123-long-enough", role=ROLE_OWNER, tree=self.tree)
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
@@ -2168,13 +2168,13 @@ class TestUser(unittest.TestCase):
     def test_add_users(self):
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "owner", "password": "123"},
+            json={"username": "owner", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_owner = rv.json["access_token"]
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "admin", "password": "123"},
+            json={"username": "admin", "password": "123-long-enough"},
         )
         assert rv.status_code == 200
         token_admin = rv.json["access_token"]
@@ -2260,7 +2260,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/site_admin/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
                 "tree": "some_tree",
@@ -2273,7 +2273,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/site_admin/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
             },
@@ -2287,7 +2287,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/site_admin_2/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
             },
@@ -2304,7 +2304,7 @@ class TestUserCreateOwner(unittest.TestCase):
         assert rv.status_code == 200
         header = {"Authorization": f"Bearer {rv.json['access_token']}"}
         body = {
-            "password": "123",
+            "password": "123-long-enough",
             "email": "test@example.com",
             "full_name": "My Name",
         }
@@ -2349,7 +2349,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/tree_owner/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
                 "tree": "some_tree",
@@ -2362,7 +2362,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/tree_owner/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
             },
@@ -2377,7 +2377,7 @@ class TestUserCreateOwner(unittest.TestCase):
             f"{BASE_URL}/users/tree_owner_2/create_owner/",
             headers={"Authorization": f"Bearer {token}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "test@example.com",
                 "full_name": "My Name",
             },
@@ -2407,7 +2407,7 @@ class TestUserNameChange(unittest.TestCase):
             user_db.create_all()
             add_user(
                 name="admin",
-                password="123",
+                password="123-long-enough",
                 email="admin@example.com",
                 role=ROLE_ADMIN,
                 tree=self.tree,
@@ -2416,7 +2416,7 @@ class TestUserNameChange(unittest.TestCase):
         self.ctx.push()
         # Get admin token
         rv = self.client.post(
-            BASE_URL + "/token/", json={"username": "admin", "password": "123"}
+            BASE_URL + "/token/", json={"username": "admin", "password": "123-long-enough"}
         )
         self.token = rv.json["access_token"]
 
@@ -2430,7 +2430,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2439,7 +2439,7 @@ class TestUserNameChange(unittest.TestCase):
         # Login as the user
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "testuser", "password": "testpass"},
+            json={"username": "testuser", "password": "testpass-long-enough"},
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
@@ -2455,14 +2455,14 @@ class TestUserNameChange(unittest.TestCase):
         # Verify old username doesn't work
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "testuser", "password": "testpass"},
+            json={"username": "testuser", "password": "testpass-long-enough"},
         )
         assert rv.status_code == 403
 
         # Verify new username works
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "renameduser", "password": "testpass"},
+            json={"username": "renameduser", "password": "testpass-long-enough"},
         )
         assert rv.status_code == 200
 
@@ -2480,7 +2480,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="regularuser",
-                password="pass123",
+                password="pass123-long-enough",
                 email="regular@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2515,14 +2515,14 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="user1",
-                password="pass1",
+                password="pass1-long-enough",
                 email="user1@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
             )
             add_user(
                 name="user2",
-                password="pass2",
+                password="pass2-long-enough",
                 email="user2@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2543,7 +2543,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2573,7 +2573,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2603,7 +2603,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2612,7 +2612,7 @@ class TestUserNameChange(unittest.TestCase):
         # Login and get token
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "testuser", "password": "testpass"},
+            json={"username": "testuser", "password": "testpass-long-enough"},
         )
         assert rv.status_code == 200
         user_token = rv.json["access_token"]
@@ -2639,14 +2639,14 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="user1",
-                password="pass1",
+                password="pass1-long-enough",
                 email="user1@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
             )
             add_user(
                 name="user2",
-                password="pass2",
+                password="pass2-long-enough",
                 email="user2@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2655,7 +2655,7 @@ class TestUserNameChange(unittest.TestCase):
         # Login as user1
         rv = self.client.post(
             BASE_URL + "/token/",
-            json={"username": "user1", "password": "pass1"},
+            json={"username": "user1", "password": "pass1-long-enough"},
         )
         assert rv.status_code == 200
         token = rv.json["access_token"]
@@ -2674,7 +2674,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="old@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2708,7 +2708,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="testuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="test@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
@@ -2736,7 +2736,7 @@ class TestUserNameChange(unittest.TestCase):
         with self.app.app_context():
             add_user(
                 name="oidcuser",
-                password="testpass",
+                password="testpass-long-enough",
                 email="oidc@example.com",
                 role=ROLE_MEMBER,
                 tree=self.tree,
