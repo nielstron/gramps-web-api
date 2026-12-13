@@ -114,7 +114,7 @@ class TestUserWelcome(unittest.TestCase):
     def _page(self, link):
         return self.client.get(link.split("localhost", 1)[1])
 
-    def _set_password(self, link, password="chosen"):
+    def _set_password(self, link, password="chosen-long-enough"):
         token = link.split("jwt=", 1)[1]
         return self.client.post(
             BASE_URL + "/users/-/password/reset/",
@@ -140,9 +140,9 @@ class TestUserWelcome(unittest.TestCase):
         self.assertNotIn(b"Reset password", rv.data)
         self.assertIn(b'<a href="http://localhost/">Log in</a>', rv.data)
         self.assertEqual(self._set_password(link).status_code, 201)
-        self.assertEqual(self._login("newbie", "chosen").status_code, 200)
+        self.assertEqual(self._login("newbie", "chosen-long-enough").status_code, 200)
         # the link works only once
-        self.assertEqual(self._set_password(link, "again").status_code, 409)
+        self.assertEqual(self._set_password(link, "again-long-enough").status_code, 409)
 
     def test_sending_again_works(self):
         self._welcome(("owner", "o"), "newbie")

@@ -211,7 +211,7 @@ class TestSingleTreeTreeArgument(unittest.TestCase):
             f"{BASE_URL}/users/owner/create_owner/",
             headers={"Authorization": f"Bearer {rv.json['access_token']}"},
             json={
-                "password": "123",
+                "password": "123-long-enough",
                 "email": "owner@example.com",
                 "full_name": "Owner",
                 "tree": tree,
@@ -225,7 +225,7 @@ class TestSingleTreeTreeArgument(unittest.TestCase):
                 json={
                     "email": "new@example.com",
                     "full_name": "New User",
-                    "password": "123",
+                    "password": "123-long-enough",
                     "tree": tree,
                 },
             )

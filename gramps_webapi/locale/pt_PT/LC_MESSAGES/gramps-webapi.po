@@ -3,7 +3,7 @@ msgstr ""
 "Project-Id-Version: Gramps Web API\n"
 "Report-Msgid-Bugs-To: https://github.com/gramps-project/gramps-web-api/"
 "issues\n"
-"POT-Creation-Date: 2026-12-09 07:21+0000\n"
+"POT-Creation-Date: 2026-12-13 18:17+0000\n"
 "PO-Revision-Date: 2026-12-09 00:00+0000\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -12,6 +12,41 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: gramps_webapi/api/emails.py
+#, python-brace-format
+msgid "You are invited to {tree_name}"
+msgstr ""
+
+#: gramps_webapi/api/emails.py
+#, python-brace-format
+msgid ""
+"You have been invited to join {tree_name}. Enter your name using the link "
+"below to sign in."
+msgstr ""
+
+#: gramps_webapi/api/emails.py
+#, fuzzy
+msgid "This invitation expires in 7 days."
+msgstr "Esta ligação expirou."
+
+#: gramps_webapi/api/emails.py
+#, fuzzy
+msgid "Set up your account"
+msgstr "Defina a sua senha"
+
+#: gramps_webapi/api/emails.py gramps_webapi/api/tasks.py
+#, fuzzy
+msgid "Sign in to Gramps Web"
+msgstr "Boas vindas ao Gramps Web"
+
+#: gramps_webapi/api/emails.py
+msgid "Use this one-time link to sign in. It expires in 15 minutes."
+msgstr ""
+
+#: gramps_webapi/api/emails.py
+msgid "If you did not request this link, you can ignore this e-mail."
+msgstr ""
 
 #: gramps_webapi/api/emails.py
 #, python-format

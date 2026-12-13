@@ -932,7 +932,7 @@ class TestUser(unittest.TestCase):
         body = {
             "email": "new_5@example.com",
             "full_name": "New Name",
-            "password": "abc",
+            "password": "abc-long-enough",
             "tree": self.tree,
             "locale": "de",
         }

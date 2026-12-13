@@ -20,14 +20,12 @@
 
 """Relation API Resource."""
 
-from collections import defaultdict, deque
 from typing import Dict
 
 from flask import Response
 from gramps.gen.db import DbReadBase
 from gramps.gen.errors import HandleError
-from gramps.gen.lib import ChildRef, Family, Person
-from gramps.gen.proxy.proxybase import ProxyDbBase
+from gramps.gen.lib import Person
 from gramps.gen.relationship import get_relationship_calculator
 from gramps.gen.types import PersonHandle
 from marshmallow import Schema
@@ -44,13 +42,11 @@ from gramps_webapi.future_gramps.relationship_path import (
 )
 
 from ...types import Handle
-from ..access import RestrictedDb
 from ..blueprint import api_blueprint
 from ..cache import request_cache_decorator
 from ..util import abort_with_message, get_db_handle, get_locale_for_language
 from . import ProtectedResource
 from .emit import GrampsJSONEncoder
-from .object_query import _resolve_dialect, _resolve_treeid
 from .schemas import (
     RelationshipItemSchema,
     RelationshipLinkPathSchema,
@@ -123,150 +119,6 @@ def _get_person_or_404(db_handle: DbReadBase, handle: Handle) -> Person:
     return person
 
 
-def _relationship_subset_db(
-    db_handle, person1: Person, person2: Person, depth: int
-) -> CachePeopleFamiliesProxy:
-    """Load the compact parent-edge table with one SQL statement.
-
-    Gramps' relationship calculator retains its exact localized and non-birth
-    relationship semantics, but traverses this bounded in-memory subset rather
-    than issuing one lookup per ancestor or preloading the complete tree.
-    """
-    dialect = _resolve_dialect(db_handle)
-    treeid = _resolve_treeid(db_handle)
-    params = []
-    tree_person = ""
-    tree_family = ""
-    if treeid is not None:
-        tree_person = "WHERE person.treeid = ?"
-        tree_family = " AND family.treeid = person.treeid"
-        params.append(treeid)
-    if dialect.value == "sqlite":
-        parent_families = (
-            "JOIN json_each(person.json_data, '$.parent_family_list') "
-            "AS parent_family"
-        )
-        children = "JOIN json_each(family.json_data, '$.child_ref_list') AS child"
-        family_handle = "parent_family.value"
-        family_index = "CAST(parent_family.key AS integer)"
-        child_handle = "json_extract(child.value, '$.ref')"
-        father_relation = "json_extract(child.value, '$.frel.value')"
-        mother_relation = "json_extract(child.value, '$.mrel.value')"
-    else:
-        parent_families = """
-CROSS JOIN LATERAL jsonb_array_elements_text(
-    COALESCE(person.json_data::jsonb -> 'parent_family_list', '[]'::jsonb)
-) WITH ORDINALITY AS parent_family(value, ordinal)
-""".strip()
-        children = """
-JOIN LATERAL jsonb_array_elements(
-    COALESCE(family.json_data::jsonb -> 'child_ref_list', '[]'::jsonb)
-) AS child(value)
-""".strip()
-        family_handle = "parent_family.value"
-        family_index = "parent_family.ordinal - 1"
-        child_handle = "child.value ->> 'ref'"
-        father_relation = "child.value #>> '{frel,value}'"
-        mother_relation = "child.value #>> '{mrel,value}'"
-    edge_cache = getattr(db_handle, "_grampsweb_relationship_parent_edges", None)
-    if edge_cache is None:
-        db_handle.dbapi.execute(
-            f"""
-SELECT person.handle, family.handle, {family_index},
-       family.father_handle, family.mother_handle,
-       CAST({father_relation} AS integer), CAST({mother_relation} AS integer)
-FROM person
-{parent_families}
-JOIN family ON family.handle = {family_handle}{tree_family}
-{children} ON {child_handle} = person.handle
-{tree_person}
-ORDER BY person.handle, {family_index}, family.handle
-""",
-            params,
-        )
-        edges_by_child = defaultdict(list)
-        edges_by_family = defaultdict(list)
-        for row in db_handle.dbapi.fetchall():
-            edges_by_child[row[0]].append(row)
-            edges_by_family[row[1]].append(row)
-        edge_cache = (edges_by_child, edges_by_family)
-        setattr(db_handle, "_grampsweb_relationship_parent_edges", edge_cache)
-    edges_by_child, edges_by_family = edge_cache
-
-    roots = (person1.handle, person2.handle)
-    reachable = set(roots)
-    family_handles = set()
-    queue = deque((handle, 0) for handle in roots)
-    while queue:
-        handle, distance = queue.popleft()
-        if distance >= depth:
-            continue
-        for edge in edges_by_child.get(handle, ()):
-            family_handles.add(edge[1])
-            for parent_handle in edge[3:5]:
-                if parent_handle and parent_handle not in reachable:
-                    reachable.add(parent_handle)
-                    queue.append((parent_handle, distance + 1))
-
-    people = []
-    for handle in reachable:
-        person = Person()
-        person.set_handle(handle)
-        person.set_parent_family_handle_list(
-            [edge[1] for edge in edges_by_child.get(handle, ())]
-        )
-        people.append(person)
-
-    families = []
-    for handle in family_handles:
-        rows = edges_by_family[handle]
-        family = Family()
-        family.set_handle(handle)
-        family.set_father_handle(rows[0][3] or None)
-        family.set_mother_handle(rows[0][4] or None)
-        for child_handle, _, _, _, _, father_relation, mother_relation in rows:
-            child_ref = ChildRef()
-            child_ref.set_reference_handle(child_handle)
-            child_ref.set_father_relation(father_relation)
-            child_ref.set_mother_relation(mother_relation)
-            family.add_child_ref(child_ref)
-        families.append(family)
-
-    subset = CachePeopleFamiliesProxy(db_handle)
-    subset.prime_people(people)
-    subset.prime_families(families)
-    # Preserve the complete root records for gender, partner families, and
-    # names used in loop diagnostics.
-    subset.prime_people((person1, person2))
-    return subset
-
-
-def _get_one_relationship_scoped(
-    db_handle,
-    person1: Person,
-    person2: Person,
-    depth: int,
-    locale,
-) -> tuple[str, int, int]:
-    """Calculate a relation from a SQL-selected ancestor subset."""
-
-    def calculate(limit: int) -> tuple[str, int, int]:
-        subset = _relationship_subset_db(db_handle, person1, person2, limit)
-        return get_one_relationship(
-            db_handle=subset,
-            person1=subset.get_person_from_handle(person1.handle),
-            person2=subset.get_person_from_handle(person2.handle),
-            depth=limit,
-            locale=locale,
-        )
-
-    first_depth = min(depth, 5)
-    result = calculate(first_depth)
-    if depth <= 5 or result[0] or result[1] > -1 or person1.handle == person2.handle:
-        return result
-    return calculate(depth)
-
-
 def get_one_relationship_for_people(
     db_handle,
     person1: Person,
@@ -274,14 +126,19 @@ def get_one_relationship_for_people(
     depth: int,
     locale,
 ) -> tuple[str, int, int]:
-    """Calculate one relationship without opening or scanning another DB."""
-    if isinstance(db_handle, (ProxyDbBase, RestrictedDb)):
-        # The SQL subset reads the base tables without any privacy filter, so a
-        # restricted database (or any proxy) computes the relationship through
-        # its own, filtered object lookups instead.
-        proxy = CachePeopleFamiliesProxy(db_handle)
-        return get_one_relationship(proxy, person1, person2, depth, locale)
-    return _get_one_relationship_scoped(db_handle, person1, person2, depth, locale)
+    """Calculate one relationship between two people.
+
+    Upstream's calculation reads only the two people's ancestors, on demand,
+    through the (possibly restricted) database's own lookups, so the fork's
+    former SQL ancestor subset is no longer needed.
+    """
+    return get_one_relationship(
+        db_handle=db_handle,
+        person1=person1,
+        person2=person2,
+        depth=depth,
+        locale=locale,
+    )
 
 
 class RelationResource(ProtectedResource, GrampsJSONEncoder):

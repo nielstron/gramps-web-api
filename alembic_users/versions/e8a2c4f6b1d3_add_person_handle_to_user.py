@@ -1,7 +1,7 @@
 """Add person_handle column to User
 
 Revision ID: e8a2c4f6b1d3
-Revises: b6f1d3a9c2e4
+Revises: ab0ce0f67d66
 Create Date: 2026-12-08 00:00:00.000000
 
 """
@@ -11,7 +11,8 @@ from alembic import op
 from sqlalchemy.engine.reflection import Inspector
 
 revision = "e8a2c4f6b1d3"
-down_revision = "b6f1d3a9c2e4"
+# chained after the fork's invite links migration (upstream: b6f1d3a9c2e4)
+down_revision = "ab0ce0f67d66"
 branch_labels = None
 depends_on = None
 
