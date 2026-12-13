@@ -21,16 +21,25 @@
 """User administration resources."""
 
 import datetime
-from gettext import gettext as _
-from typing import Optional, Tuple
+from gettext import NullTranslations
+from typing import Callable, Optional, Tuple
 
 import sqlalchemy as sa
 from flask import abort, current_app, jsonify, render_template, request
-from flask_jwt_extended import create_access_token, get_jwt, get_jwt_identity
+from flask_jwt_extended import (
+    create_access_token,
+    decode_token,
+    get_jwt,
+    get_jwt_identity,
+    verify_jwt_in_request,
+)
+from flask_jwt_extended.exceptions import JWTExtendedException
+from jwt.exceptions import ExpiredSignatureError, PyJWTError
 from marshmallow import Schema, validate
 from webargs import fields
 
 from ...auth import (
+    UNCHANGED,
     User,
     add_user,
     add_users,
@@ -52,6 +61,7 @@ from ...auth import (
 from ...auth.oidc_helpers import is_local_auth_disabled, is_oidc_enabled
 from ...auth.const import (
     CLAIM_LIMITED_SCOPE,
+    CLAIM_WELCOME,
     PERM_ADD_OTHER_TREE_USER,
     PERM_ADD_USER,
     PERM_DEL_OTHER_TREE_USER,
@@ -78,7 +88,13 @@ from ...auth.const import (
 from ...auth.password_policy import password_policy_error
 from ...auth.passwords import PASSWORD_DISABLED
 from ...const import TREE_MULTI
-from ..auth import has_permissions, require_permissions
+from ...i18n import get_translation, html_lang
+from ...single_tree import get_single_tree_id, is_single_tree, resolve_tree_argument
+from ..auth import (
+    has_permissions,
+    jwt_limited_scope_required,
+    require_permissions,
+)
 from ..blueprint import api_blueprint
 from ..home_person import find_home_person
 from ..ratelimiter import limiter
@@ -87,10 +103,14 @@ from ..tasks import (
     send_email_confirm_email,
     send_email_new_user,
     send_email_reset_password,
+    send_email_welcome,
 )
 from ..util import (
     abort_with_message,
+    close_db,
+    get_config,
     get_db_handle,
+    get_db_outside_request,
     get_tree_from_jwt,
     get_tree_id,
     get_tree_id_or_none,
@@ -178,6 +198,57 @@ def abort_if_weak_password(password: str) -> None:
     error = password_policy_error(password)
     if error:
         abort_with_message(400, error)
+
+
+def _existing_handles(tree: str | None, handles: set[str]) -> set[str]:
+    """Return those of the person handles that exist in a tree.
+
+    People the caller can't see count as missing.
+    """
+    if not handles or not tree or not tree_exists(tree):
+        return set()
+    if tree == get_tree_from_jwt():
+        # the request's database, which hides private people if it must
+        db_handle = get_db_handle()
+        return {handle for handle in handles if db_handle.has_person_handle(handle)}
+    db_handle = get_db_outside_request(
+        tree=tree,
+        view_private=has_permissions([PERM_VIEW_PRIVATE]),
+        readonly=True,
+        user_id=get_jwt_identity(),
+    )
+    try:
+        return {handle for handle in handles if db_handle.has_person_handle(handle)}
+    finally:
+        close_db(db_handle)
+
+
+def check_person_links(user_details: list[dict]) -> None:
+    """Set links to people who no longer exist, or are hidden, to None.
+
+    The link is only checked when read: people can be deleted or merged away
+    outside of this API, e.g. in Gramps Desktop.
+    """
+
+    def tree_of(details: dict) -> str | None:
+        # in a single-tree setup, an empty tree is the configured tree
+        return details.get("tree") or get_single_tree_id()
+
+    handles_by_tree: dict[str | None, set[str]] = {}
+    for details in user_details:
+        if details.get("person_handle"):
+            handles_by_tree.setdefault(tree_of(details), set()).add(
+                details["person_handle"]
+            )
+    # keyed by tree, as copied trees share handles
+    existing = {
+        (tree, handle)
+        for tree, handles in handles_by_tree.items()
+        for handle in _existing_handles(tree, handles)
+    }
+    for details in user_details:
+        if (tree_of(details), details.get("person_handle")) not in existing:
+            details["person_handle"] = None
 
 
 class UserChangeBase(ProtectedResource):
@@ -361,9 +432,7 @@ class UsersResource(ProtectedResource):
             if args["tree"] is not None and args["tree"] != tree:
                 abort_with_message(403, "Not authorized to view other trees' users")
             # return only this tree's users
-            # only include treeless users in single-tree setup
-            is_single = current_app.config["TREE"] != TREE_MULTI
-            scope = {"tree": tree, "include_treeless": is_single}
+            scope = {"tree": tree}
 
         # the filters are applied on top of the permission-scoped query, so
         # tree/permission boundaries are always respected
@@ -376,6 +445,7 @@ class UsersResource(ProtectedResource):
             include_guid=True,
             include_oidc_accounts=include_oidc,
         )
+        check_person_links(details)
 
         res = jsonify(details)
         res.headers.add("X-Total-Count", str(total_count))
@@ -397,7 +467,7 @@ class UsersResource(ProtectedResource):
             else:
                 if (
                     not tree
-                    and current_app.config["TREE"] == TREE_MULTI
+                    and not is_single_tree()
                     and user_dict.get("role", 0) < ROLE_ADMIN
                 ):
                     # only admins may be treeless, since a non-admin without
@@ -460,6 +530,17 @@ class UserPutBodyArgs(Schema):
         },
     )
 
+    person_handle = fields.Str(
+        required=False,
+        allow_none=True,
+        validate=validate.Length(min=1),
+        metadata={
+            "description": "Handle of the person in the user's tree that the"
+            " user is, or null to remove the link. Requires the permission to"
+            " edit other users, also for one's own user."
+        },
+    )
+
 
 class UserPostBodyArgs(Schema):
     """Body arguments for POST /users/<user_name>/."""
@@ -519,6 +600,7 @@ class UserResource(UserChangeBase):
             abort_with_message(404, "User does not exist")
         if own_user:
             details["has_password"] = get_pwhash(user_name) != PASSWORD_DISABLED
+        check_person_links([details])
 
         # Always include OIDC account information if OIDC is enabled and user has permissions
         if is_oidc_enabled() and has_permissions([PERM_VIEW_OTHER_USER]):
@@ -538,6 +620,10 @@ class UserResource(UserChangeBase):
         for example a service account's, and ends all of their sessions. The
         response never carries the password.
         """
+        if "person_handle" in args and user_name == "-":
+            # users may not choose who they are; editing other users is what
+            # owners may do, so they can still link themselves
+            require_permissions([PERM_EDIT_OTHER_USER])
         user_name, other_tree = self.prepare_edit(user_name)
 
         if "password" in args:
@@ -580,11 +666,7 @@ class UserResource(UserChangeBase):
             require_permissions([PERM_EDIT_USER_TREE])
             if not tree_exists(args["tree"]):
                 abort_with_message(422, "Tree does not exist")
-        if (
-            "role" in args
-            and args["role"] < ROLE_ADMIN
-            and current_app.config["TREE"] == TREE_MULTI
-        ):
+        if "role" in args and args["role"] < ROLE_ADMIN and not is_single_tree():
             # demoting a site admin: only admins may be treeless, since a
             # non-admin without a tree could never obtain a token
             try:
@@ -604,6 +686,8 @@ class UserResource(UserChangeBase):
                 user_name,
                 "Cannot downgrade the only owner or higher user of a tree",
             )
+        if args.get("person_handle"):
+            self.abort_unless_person_exists(user_name, args)
         try:
             modify_user(
                 name=user_name,
@@ -613,10 +697,33 @@ class UserResource(UserChangeBase):
                 fullname=args.get("full_name"),
                 role=args.get("role"),
                 tree=args.get("tree"),
+                person_handle=args.get("person_handle", UNCHANGED),
             )
         except ValueError as exc:
             abort_with_message(409, str(exc))
         return "", 200
+
+    @staticmethod
+    def abort_unless_person_exists(user_name: str, args: dict) -> None:
+        """Abort unless the person to link exists in the user's tree."""
+        # with a new tree, the person must be in that one
+        tree = args.get("tree") or get_tree_id_or_none(get_guid(user_name))
+        if not tree:
+            abort_with_message(422, "User has no tree")
+        if tree == get_tree_from_jwt():
+            db_handle = get_db_handle()
+            exists = db_handle.has_person_handle(args["person_handle"])
+        else:
+            # site admins, who may see everything
+            db_handle = get_db_outside_request(
+                tree=tree, view_private=True, readonly=True, user_id=get_jwt_identity()
+            )
+            try:
+                exists = db_handle.has_person_handle(args["person_handle"])
+            finally:
+                close_db(db_handle)
+        if not exists:
+            abort_with_message(422, "Person does not exist in the user's tree")
 
     @api_blueprint.arguments(UserPostBodyArgs, location="json")
     def post(self, args, user_name: str):
@@ -635,11 +742,7 @@ class UserResource(UserChangeBase):
             if not tree_exists(args["tree"]):
                 abort_with_message(422, "Tree does not exist")
         new_tree = args.get("tree") or tree
-        if (
-            not new_tree
-            and current_app.config["TREE"] == TREE_MULTI
-            and args["role"] < ROLE_ADMIN
-        ):
+        if not new_tree and not is_single_tree() and args["role"] < ROLE_ADMIN:
             # only admins may be treeless, since a non-admin without a tree
             # could never obtain a token
             abort_with_message(422, "Tree is required")
@@ -685,6 +788,37 @@ class UserResource(UserChangeBase):
         return "", 200
 
 
+# JWT claim with the language chosen when an e-mail link was sent, so that
+# the page the link opens is shown in that language as well
+CLAIM_LOCALE = "locale"
+
+
+def email_locale_field() -> fields.Str:
+    """Return the field for the language of an e-mail sent by an endpoint."""
+    return fields.Str(
+        load_default=None,
+        validate=validate.Length(min=1, max=5),
+        metadata={
+            "description": (
+                "Language code for the e-mail and for the page its link opens. "
+                "Without one, or for a language without translations, they "
+                "are in English."
+            )
+        },
+    )
+
+
+def locale_claims(locale: Optional[str]) -> dict:
+    """Return the JWT claims that carry the language of an e-mail link."""
+    return {CLAIM_LOCALE: locale} if locale else {}
+
+
+class EmailLocaleQueryArgs(Schema):
+    """Query arguments of endpoints that send an e-mail."""
+
+    locale = email_locale_field()
+
+
 class UserRegisterBodyArgs(Schema):
     """Body arguments for POST /users/<user_name>/register/."""
 
@@ -704,6 +838,7 @@ class UserRegisterBodyArgs(Schema):
         required=False,
         metadata={"description": "Tree ID the user belongs to."},
     )
+    locale = email_locale_field()
 
 
 def is_registration_disabled(tree: Optional[str]) -> bool:
@@ -716,9 +851,15 @@ def is_registration_disabled(tree: Optional[str]) -> bool:
     # without local authentication, a registered user could never log in
     if is_local_auth_disabled():
         return True
+    if tree:
+        try:
+            tree = resolve_tree_argument(tree)
+        except ValueError:
+            # a tree nobody can register for, reported like a disabled one
+            return True
     # check if there are tree owners or, in a single-tree setup,
     # tree admins
-    if current_app.config["TREE"] == TREE_MULTI:
+    if not is_single_tree():
         roles = [ROLE_OWNER]
     else:
         roles = [ROLE_OWNER, ROLE_ADMIN]
@@ -769,17 +910,21 @@ class UserRegisterResource(Resource):
         # returns 405 in every setup. Without a tree, owners of any tree count.
         if is_registration_disabled(tree=args.get("tree")):
             abort_with_message(405, "Registration is disabled")
-        if not args.get("tree") and current_app.config["TREE"] == TREE_MULTI:
+        if not args.get("tree") and not is_single_tree():
             # if multi-tree is enabled, tree is required
             abort_with_message(422, "tree is required")
-        if (
-            "tree" in args
-            and current_app.config["TREE"] != TREE_MULTI
-            and args["tree"] != current_app.config["TREE"]
-        ):
-            abort_with_message(422, "Not allowed in single-tree setup")
-        if "tree" in args and not tree_exists(args["tree"]):
-            abort_with_message(422, "Tree does not exist")
+        tree = args.get("tree")
+        if "tree" in args:
+            try:
+                tree = resolve_tree_argument(args["tree"])
+            except ValueError:
+                abort_with_message(422, "Not allowed in single-tree setup")
+            if not tree_exists(tree):
+                abort_with_message(422, "Tree does not exist")
+        if is_single_tree():
+            # registered users of the configured tree are stored without a
+            # tree, as without the argument, see gramps_webapi.single_tree
+            tree = None
         abort_if_weak_password(args["password"])
         try:
             add_user(
@@ -787,7 +932,7 @@ class UserRegisterResource(Resource):
                 password=args["password"],
                 email=args["email"],
                 fullname=args["full_name"],
-                tree=args.get("tree"),
+                tree=tree,
                 role=ROLE_UNCONFIRMED,
             )
         except ValueError as exc:
@@ -798,6 +943,7 @@ class UserRegisterResource(Resource):
             additional_claims={
                 "email": args["email"],
                 CLAIM_LIMITED_SCOPE: SCOPE_CONF_EMAIL,
+                **locale_claims(args["locale"]),
             },
             # link does not expire
             expires_delta=False,
@@ -807,6 +953,7 @@ class UserRegisterResource(Resource):
             email=args["email"],
             user_name=user_name,
             token=token,
+            locale=args["locale"],
         )
         return "", 201
 
@@ -844,14 +991,14 @@ class UserCreateOwnerResource(LimitedScopeProtectedResource):
             abort(404)
         abort_if_local_auth_disabled()
         claims = get_jwt()
-        if "tree" in args and not tree_exists(args["tree"]):
-            abort_with_message(422, "Tree does not exist")
-        if (
-            "tree" in args
-            and current_app.config["TREE"] != TREE_MULTI
-            and args["tree"] != current_app.config["TREE"]
-        ):
-            abort_with_message(422, "Not allowed in single-tree setup")
+        tree_arg = args.get("tree")
+        if "tree" in args:
+            try:
+                tree_arg = resolve_tree_argument(args["tree"])
+            except ValueError:
+                abort_with_message(422, "Not allowed in single-tree setup")
+            if not tree_exists(tree_arg):
+                abort_with_message(422, "Tree does not exist")
         abort_if_weak_password(args["password"])
         if claims[CLAIM_LIMITED_SCOPE] == SCOPE_CREATE_ADMIN:
             if get_number_users() > 0:
@@ -862,12 +1009,12 @@ class UserCreateOwnerResource(LimitedScopeProtectedResource):
                 password=args["password"],
                 email=args["email"],
                 fullname=args["full_name"],
-                tree=args.get("tree"),
+                tree=tree_arg,
                 role=ROLE_ADMIN,
             )
         elif claims[CLAIM_LIMITED_SCOPE] == SCOPE_CREATE_OWNER:
             tree = claims["tree"]
-            if "tree" in args and args["tree"] != tree:
+            if "tree" in args and tree_arg != tree:
                 abort_with_message(422, "Not allowed for this tree")
             if not tree_exists(tree_id=tree):
                 abort_with_message(422, "Tree does not exist")
@@ -967,7 +1114,8 @@ class UserTriggerResetPasswordResource(Resource):
     """Resource for obtaining a one-time JWT for password reset."""
 
     @limiter.limit("1/second")
-    def post(self, user_name):
+    @api_blueprint.arguments(EmailLocaleQueryArgs, location="query")
+    def post(self, args, user_name):
         """Post username to initiate the password reset."""
         abort_if_local_auth_disabled()
         if user_name == "-":
@@ -978,17 +1126,11 @@ class UserTriggerResetPasswordResource(Resource):
         email = details.get("email")
         if not email:
             return "", 201
-        user_id = get_guid(name=user_name)
-        token = create_access_token(
-            identity=str(user_id),
-            # the hash of the existing password is stored in the token in order
-            # to make sure the reset token can only be used once
-            additional_claims={
-                "old_hash": get_pwhash(user_name),
-                CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
-            },
-            # password reset has to be triggered within 1h
+        # password reset has to be triggered within 1h
+        token = create_reset_password_token(
+            user_name,
             expires_delta=datetime.timedelta(hours=1),
+            locale=args["locale"],
         )
         try:
             run_task(
@@ -996,9 +1138,88 @@ class UserTriggerResetPasswordResource(Resource):
                 email=email,
                 user_name=user_name,
                 token=token,
+                locale=args["locale"],
             )
         except ValueError:
             abort_with_message(500, "Error while trying to send e-mail")
+        return "", 201
+
+
+def create_reset_password_token(
+    user_name: str,
+    expires_delta: datetime.timedelta,
+    welcome: bool = False,
+    locale: Optional[str] = None,
+) -> str:
+    """Create a one-time token for the reset password page.
+
+    With `welcome`, the page greets a new user instead of offering a reset.
+    With `locale`, the page is shown in that language.
+    """
+    claims: dict[str, str | bool] = {
+        # the hash of the existing password is stored in the token in order
+        # to make sure the reset token can only be used once
+        "old_hash": get_pwhash(user_name),
+        CLAIM_LIMITED_SCOPE: SCOPE_RESET_PW,
+    }
+    if welcome:
+        claims[CLAIM_WELCOME] = True
+    claims.update(locale_claims(locale))
+    return create_access_token(
+        identity=str(get_guid(name=user_name)),
+        additional_claims=claims,
+        expires_delta=expires_delta,
+    )
+
+
+class UserWelcomeResource(ProtectedResource):
+    """Resource for sending a welcome e-mail to a new user."""
+
+    @api_blueprint.arguments(EmailLocaleQueryArgs, location="query")
+    def post(self, args, user_name: str):
+        """Send a user an e-mail with a link to choose their password.
+
+        Meant for users an owner or admin has just created. The link opens the
+        reset password page and can be used once, within the number of days
+        configured as `WELCOME_LINK_EXPIRY_DAYS`. Call again to send a new
+        link, e.g. after the first one expired.
+        """
+        abort_if_local_auth_disabled()
+        # checked before looking the user up, so that the endpoint does not
+        # reveal user names to everybody
+        require_permissions([PERM_ADD_USER])
+        try:
+            user_id = get_guid(name=user_name)
+        except ValueError:
+            abort_with_message(404, "User does not exist")
+        # the same permissions as for adding the user in the first place
+        source_tree = get_tree_from_jwt()
+        destination_tree = get_tree_id_or_none(user_id)
+        if source_tree is None or source_tree != destination_tree:
+            require_permissions([PERM_ADD_OTHER_TREE_USER])
+        abort_if_higher_role(user_id)
+        details = get_user_details(user_name)
+        assert details is not None  # for type checker
+        email = details.get("email")
+        if not email:
+            abort_with_message(422, "User has no e-mail address")
+        days = int(current_app.config["WELCOME_LINK_EXPIRY_DAYS"])
+        token = create_reset_password_token(
+            user_name,
+            expires_delta=datetime.timedelta(days=days),
+            welcome=True,
+            locale=args["locale"],
+        )
+        own_details = get_user_details(get_name(get_jwt_identity())) or {}
+        run_task(
+            send_email_welcome,
+            email=email,
+            user_name=user_name,
+            inviter=own_details.get("full_name") or own_details.get("name") or "",
+            token=token,
+            days=days,
+            locale=args["locale"],
+        )
         return "", 201
 
 
@@ -1011,9 +1232,48 @@ class UserResetPasswordBodyArgs(Schema):
     )
 
 
-class UserResetPasswordResource(LimitedScopeProtectedResource):
+def _login_url() -> str:
+    """Return where to log in: the frontend, by default served at the base URL."""
+    return get_config("FRONTEND_URL") or get_config("BASE_URL")
+
+
+def _link_error_page(
+    title: str, message: str, status: int, translation: NullTranslations
+):
+    """Return an error page for a link from an e-mail that can't be used."""
+    _ = translation.gettext
+    page = render_template(
+        "reset_password_error.html",
+        title=title,
+        message=message,
+        login_url=_login_url(),
+        login_label=_("Go to login"),
+        lang=html_lang(translation),
+    )
+    return page, status
+
+
+def _new_link_hint(_: Callable[[str], str]) -> str:
+    """Return how to get a new link, for the error pages."""
+    return _('Use "Forgot password" on the login page to get a new link.')
+
+
+def _expired_link_locale() -> Optional[str]:
+    """Return the language stored in the expired token of the request."""
+    token = request.args.get(current_app.config["JWT_QUERY_STRING_NAME"])
+    if not token:
+        return None
+    # only the expiry failed, so the signature is still checked here
+    try:
+        return decode_token(token, allow_expired=True).get(CLAIM_LOCALE)
+    except (JWTExtendedException, PyJWTError):
+        return None
+
+
+class UserResetPasswordResource(Resource):
     """Resource for resetting a user password."""
 
+    @jwt_limited_scope_required
     @api_blueprint.arguments(UserResetPasswordBodyArgs, location="json")
     def post(self, args):
         """Post new password."""
@@ -1039,23 +1299,76 @@ class UserResetPasswordResource(LimitedScopeProtectedResource):
         return "", 201
 
     def get(self):
-        """Reset password form."""
+        """Reset password form.
+
+        Opened from a link in an e-mail, so problems with the link are shown
+        as a page rather than as a JSON error.
+        """
         abort_if_local_auth_disabled()
-        user_id = get_jwt_identity()
         try:
-            username = get_name(user_id)
-        except ValueError:
-            abort_with_message(401, "User not found for token ID")
+            verify_jwt_in_request()
+        except ExpiredSignatureError:
+            translation = get_translation(_expired_link_locale())
+            _ = translation.gettext
+            return _link_error_page(
+                _("This link has expired"), _new_link_hint(_), 401, translation
+            )
+        except (JWTExtendedException, PyJWTError):
+            # a broken token has no language to read
+            translation = get_translation(None)
+            _ = translation.gettext
+            return _link_error_page(
+                _("This link is not valid"),
+                _("Check that you opened the whole link from the e-mail.")
+                + " "
+                + _new_link_hint(_),
+                422,
+                translation,
+            )
         claims = get_jwt()
-        if claims[CLAIM_LIMITED_SCOPE] != SCOPE_RESET_PW:
+        translation = get_translation(claims.get(CLAIM_LOCALE))
+        _ = translation.gettext
+        if claims.get(CLAIM_LIMITED_SCOPE) != SCOPE_RESET_PW:
             # This is a wrong token!
             abort_with_message(403, "Wrong token")
+        try:
+            username = get_name(get_jwt_identity())
+        except ValueError:
+            abort_with_message(401, "User not found for token ID")
         # the old PW hash is stored in the reset JWT to check if the token has
         # been used already
         if claims["old_hash"] != get_pwhash(username):
-            # the one-time token has been used before!
-            return render_template("reset_password_error.html", username=username)
-        return render_template("reset_password.html", username=username)
+            return _link_error_page(
+                _("This link has already been used"),
+                _new_link_hint(_),
+                409,
+                translation,
+            )
+        welcome = claims.get(CLAIM_WELCOME, False)
+        texts = {
+            "title": _("Set your password") if welcome else _("Reset password"),
+            "new_password": _("New password"),
+            "repeat_password": _("Repeat password"),
+            "save": _("Save password"),
+            "success": (
+                _("Your password has been set")
+                if welcome
+                else _("Your password has been changed")
+            ),
+            "log_in": _("Log in"),
+            "error_mismatch": _("The passwords do not match."),
+            "error_not_accepted": _("This password is not accepted."),
+            "error_expired": _("This link has expired."),
+            "error_used": _("This link has already been used."),
+            "error_unexpected": _("Something went wrong. Please try again."),
+        }
+        return render_template(
+            "reset_password.html",
+            username=username,
+            login_url=_login_url(),
+            texts=texts,
+            lang=html_lang(translation),
+        )
 
 
 class UserConfirmEmailResource(LimitedScopeProtectedResource):
@@ -1084,7 +1397,6 @@ class UserConfirmEmailResource(LimitedScopeProtectedResource):
             # we cannot use get_tree_from_jwt here since the JWT does not
             # contain the tree ID
             tree = get_tree_id(user_id)
-            is_multi = current_app.config["TREE"] == TREE_MULTI
             run_task(
                 send_email_new_user,
                 username=username,
@@ -1092,13 +1404,18 @@ class UserConfirmEmailResource(LimitedScopeProtectedResource):
                 email=claims["email"],
                 tree=tree,
                 # for single-tree setups, send e-mail also to admins
-                include_admins=not is_multi,
-                # for single-tree setups, send e-mail to users with empty tree ID
-                include_treeless=not is_multi,
+                include_admins=is_single_tree(),
             )
+        translation = get_translation(claims.get(CLAIM_LOCALE))
+        _ = translation.gettext
         title = _("E-mail address confirmation")
         message = _(
             "Thank you for confirming your e-mail address. "
             "An administrator will review your account request."
         )
-        return render_template("confirmation.html", title=title, message=message)
+        return render_template(
+            "confirmation.html",
+            title=title,
+            message=message,
+            lang=html_lang(translation),
+        )

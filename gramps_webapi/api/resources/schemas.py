@@ -58,6 +58,41 @@ class DateFormatQueryArgs(Schema):
     )
 
 
+class DateFormatsQueryArgs(Schema):
+    """Query arguments for listing date display formats."""
+
+    locale = fields.Str(
+        load_default=None,
+        validate=validate.Length(min=1, max=5),
+        metadata={
+            "description": (
+                "Language code whose date formats should be returned. If omitted "
+                "or unavailable, the server's default locale is used."
+            )
+        },
+    )
+
+
+class DateFormatOptionSchema(_Base):
+    """A date format number, locale-specific name, and example."""
+
+    number = fields.Int(metadata={"description": "Date format number."})
+    name = fields.Str(metadata={"description": "Locale-specific format name."})
+    example = fields.Str(metadata={"description": "Example date in this format."})
+
+
+class DateFormatsSchema(_Base):
+    """Available date formats for a locale."""
+
+    locale = fields.Str(
+        metadata={"description": "Effective Gramps language code."},
+    )
+    formats = fields.List(
+        fields.Nested(DateFormatOptionSchema),
+        metadata={"description": "Date format options in number order."},
+    )
+
+
 def validate_push_endpoint(value: str) -> str:
     """Validate a browser-provided push endpoint without contacting it."""
     try:
@@ -465,6 +500,12 @@ class PersonProfileSchema(_Base):
     )
     handle = fields.Str(
         metadata={"description": "Unique handle for the person."},
+    )
+    alternate_names_display = fields.List(
+        fields.Str(),
+        metadata={
+            "description": "Display names of the alternate names, aligned by index with alternate_names; formatted like name_display."
+        },
     )
     name_display = fields.Str(
         metadata={"description": "Full display name."},
@@ -2135,6 +2176,18 @@ class UndoTransactionSchema(_Base):
     )
 
 
+class HistoryUserSchema(_Base):
+    """A user who appears in the transaction history."""
+
+    name = fields.Str(
+        metadata={"description": "User name, as accepted by the `user` filter."},
+    )
+    full_name = fields.Str(
+        allow_none=True,
+        metadata={"description": "The user's full name."},
+    )
+
+
 class ObjectChangeSchema(_Base):
     """A single change to one object, as returned by the object history endpoint."""
 
@@ -3190,6 +3243,12 @@ class TimelinePersonProfileSchema(_Base):
     handle = fields.Str(
         metadata={"description": "Unique handle for the person."},
     )
+    alternate_names_display = fields.List(
+        fields.Str(),
+        metadata={
+            "description": "Display names of the alternate names, aligned by index with alternate_names; formatted like name_display."
+        },
+    )
     name_display = fields.Str(
         metadata={"description": "Full display name."},
     )
@@ -3566,6 +3625,14 @@ class UserSchema(_Base):
         metadata={
             "description": "ID of the tree the user belongs to;"
             " empty for treeless site admins."
+        },
+    )
+    person_handle = fields.Str(
+        allow_none=True,
+        metadata={
+            "description": "Handle of the person in the user's tree that the"
+            " user is, set by an owner. Null if there is none, if the person no"
+            " longer exists or if the caller can't see them."
         },
     )
     oidc_accounts = fields.List(

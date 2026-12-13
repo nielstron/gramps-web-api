@@ -19,9 +19,13 @@
 
 """Texts for e-mails."""
 
+from __future__ import annotations
+
 import re
 from gettext import gettext as _
 from html import escape
+
+from ..i18n import get_translation
 
 EMAIL_CSS_STYLES = """
 body {
@@ -120,26 +124,59 @@ def email_magic_login(base_url: str, token: str):
     return body, body_html
 
 
-def email_reset_pw(base_url: str, user_name: str, token: str):
+def email_reset_pw(
+    base_url: str, user_name: str, token: str, locale: str | None = None
+):
     """Reset password e-mail text."""
     url = f"""{base_url}/api/users/-/password/reset/?jwt={token}"""
 
-    body = email_body_reset_pw(user_name=user_name, url=url)
-    body_html = email_htmlbody_reset_pw(user_name=user_name, url=url)
+    body = email_body_reset_pw(user_name=user_name, url=url, locale=locale)
+    body_html = email_htmlbody_reset_pw(user_name=user_name, url=url, locale=locale)
     return (body, body_html)
 
 
-def email_confirm_email(base_url: str, user_name: str, token: str):
+def email_confirm_email(
+    base_url: str, user_name: str, token: str, locale: str | None = None
+):
     """Confirm e-mail address e-mail text."""
     url = f"""{base_url}/api/users/-/email/confirm/?jwt={token}"""
 
-    body = email_body_confirm_email(user_name=user_name, url=url)
-    body_html = email_htmlbody_confirm_email(user_name=user_name, url=url)
+    body = email_body_confirm_email(user_name=user_name, url=url, locale=locale)
+    body_html = email_htmlbody_confirm_email(
+        user_name=user_name, url=url, locale=locale
+    )
     return (body, body_html)
 
 
-def email_new_user(base_url: str, username: str, fullname: str, email: str):
+def email_welcome(
+    base_url: str,
+    user_name: str,
+    inviter: str,
+    token: str,
+    days: int,
+    locale: str | None = None,
+):
+    """Welcome e-mail text for a user created by somebody else."""
+    # the same page as for a password reset
+    url = f"""{base_url}/api/users/-/password/reset/?jwt={token}"""
+    body = email_body_welcome(
+        user_name=user_name, inviter=inviter, url=url, days=days, locale=locale
+    )
+    body_html = email_htmlbody_welcome(
+        user_name=user_name, inviter=inviter, url=url, days=days, locale=locale
+    )
+    return (body, body_html)
+
+
+def email_new_user(
+    base_url: str,
+    username: str,
+    fullname: str,
+    email: str,
+    locale: str | None = None,
+):
     """E-mail notifying owners of a new registered user."""
+    _ = get_translation(locale).gettext
     intro = _("A new user registered at %s.") % base_url
     next_step = _(
         "Please review this user registration and assign a role to " "enable access:"
@@ -184,7 +221,8 @@ def email_htmltemplate(header: str, containerContent: str) -> str:
     }
 
 
-def email_body_reset_pw(user_name: str, url: str) -> str:
+def email_body_reset_pw(user_name: str, url: str, locale: str | None = None) -> str:
+    _ = get_translation(locale).gettext
     header = _("Reset Your Password")
     greeting = _("Hi %s,") % user_name
     descMail = _(
@@ -208,7 +246,8 @@ def email_body_reset_pw(user_name: str, url: str) -> str:
     """
 
 
-def email_htmlbody_reset_pw(user_name: str, url: str) -> str:
+def email_htmlbody_reset_pw(user_name: str, url: str, locale: str | None = None) -> str:
+    _ = get_translation(locale).gettext
     header = _("Reset Your Password")
     greeting = _("Hi %s,") % user_name
     descMail = _(
@@ -242,14 +281,16 @@ def email_htmlbody_reset_pw(user_name: str, url: str) -> str:
     return email_htmltemplate(header, containerContent)
 
 
-def email_body_confirm_email(user_name: str, url: str) -> str:
+def email_body_confirm_email(
+    user_name: str, url: str, locale: str | None = None
+) -> str:
+    _ = get_translation(locale).gettext
     header = _("Confirm your e-mail address")
     welcome = _("Welcome to Gramps Web")
     greeting = _("Hi %s,") % user_name
     descLink = _(
         "Please click on the following link, or paste this into your browser "
-        "to confirm your email address. You will be able to log on once a "
-        "tree owner reviews and approves your account."
+        "to confirm your email address."
     )
     descFurtherAction = _(
         "You will be able to log on once a tree owner reviews and approves your account."
@@ -267,7 +308,10 @@ def email_body_confirm_email(user_name: str, url: str) -> str:
     """
 
 
-def email_htmlbody_confirm_email(user_name: str, url: str) -> str:
+def email_htmlbody_confirm_email(
+    user_name: str, url: str, locale: str | None = None
+) -> str:
+    _ = get_translation(locale).gettext
     header = _("Confirm your e-mail address")
     welcome = _("Welcome to Gramps Web")
     greeting = _("Hi %s,") % user_name
@@ -296,3 +340,77 @@ def email_htmlbody_confirm_email(user_name: str, url: str) -> str:
         "descFurtherAction": descFurtherAction,
     }
     return email_htmltemplate(header, containerContent)
+
+
+def _welcome_texts(
+    user_name: str, inviter: str, days: int, locale: str | None
+) -> dict[str, str]:
+    """Return the texts shared by both versions of the welcome e-mail."""
+    translation = get_translation(locale)
+    _ = translation.gettext
+    return {
+        "header": _("Welcome to Gramps Web"),
+        "intro": _("%s has created an account for you on Gramps Web.") % inviter,
+        "username_line": _("Your user name: %s") % user_name,
+        # the number of days needs a plural form in many languages
+        "desc_expiry": translation.ngettext(
+            "The link can be used once and is valid for %s day. If it has "
+            'expired, use the "forgot password" link on the login page.',
+            "The link can be used once and is valid for %s days. If it has "
+            'expired, use the "forgot password" link on the login page.',
+            days,
+        )
+        % days,
+    }
+
+
+def email_body_welcome(
+    user_name: str, inviter: str, url: str, days: int, locale: str | None = None
+) -> str:
+    """Plain-text body of the welcome e-mail."""
+    _ = get_translation(locale).gettext
+    texts = _welcome_texts(
+        user_name=user_name, inviter=inviter, days=days, locale=locale
+    )
+    desc_link = _(
+        "Please click on the following link, or paste this into your browser, "
+        "to choose your password:"
+    )
+    return f"""{texts["header"]}
+
+{texts["intro"]}
+{texts["username_line"]}
+
+{desc_link}
+
+{url}
+
+{texts["desc_expiry"]}
+    """
+
+
+def email_htmlbody_welcome(
+    user_name: str, inviter: str, url: str, days: int, locale: str | None = None
+) -> str:
+    """HTML body of the welcome e-mail."""
+    _ = get_translation(locale).gettext
+    # names are free text, unlike the rest of the e-mail
+    texts = _welcome_texts(
+        user_name=escape(user_name), inviter=escape(inviter), days=days, locale=locale
+    )
+    container_content = """
+        <div class="header">%(header)s</div>
+        <div class="content">
+            <p>%(intro)s</p>
+            <p>%(username_line)s</p>
+            <p>%(desc_action)s</p>
+            <a href="%(url)s" class="button">%(button_label)s</a>
+            <p>%(desc_expiry)s</p>
+        </div>
+    """ % {
+        **texts,
+        "desc_action": _("Click the button below to choose your password:"),
+        "url": url,
+        "button_label": _("Choose password"),
+    }
+    return email_htmltemplate(texts["header"], container_content)

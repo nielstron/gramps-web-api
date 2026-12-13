@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y \
   gir1.2-gexiv2-0.10 gir1.2-osmgpsmap-1.0 poppler-utils \
   libgirepository1.0-dev libicu-dev libopencv-dev tesseract-ocr \
   tesseract-ocr-all gir1.2-pango-1.0 \
+  fonts-noto-core fonts-noto-cjk \
   && rm -rf /var/lib/apt/lists/*
 
 RUN pip install opencv-python
@@ -26,6 +27,11 @@ RUN mkdir -p $GRAMPSHOME/gramps/gramps$GRAMPS_VERSION/plugins && \
 # Gramps needs a writable ~/.cache/gramps, otherwise the example tree import
 # fails
 RUN mkdir -p /home/vscode/.cache && chown -R vscode:vscode /home/vscode/.cache
+
+# Mount points for the persistent Claude Code / Codex volumes (see
+# docker-compose.yml). Creating them here makes fresh volumes owned by vscode.
+RUN mkdir -p /home/vscode/.claude /home/vscode/.codex \
+  && chown vscode:vscode /home/vscode/.claude /home/vscode/.codex
 
 USER vscode
 

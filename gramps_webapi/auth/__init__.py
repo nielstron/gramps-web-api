@@ -34,6 +34,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql.functions import coalesce
 
 from ..const import DB_CONFIG_ALLOWED_KEYS
+from ..single_tree import get_single_tree_id, treeless_users_belong_to
 from .const import (
     ACCESS_TOKEN_LABEL_MAX_LENGTH,
     ACCESS_TOKEN_MAX_PER_SCOPE,
@@ -51,6 +52,9 @@ from .sql_guid import GUID
 user_db = SQLAlchemy()
 
 MAX_PUSH_SUBSCRIPTIONS_PER_USER = 20
+
+# default for arguments where None is a valid new value
+UNCHANGED: Any = object()
 
 
 def add_user(
@@ -188,6 +192,38 @@ def set_user_settings(guid: str, settings: Dict[str, Any]) -> None:
     user_db.session.commit()  # pylint: disable=no-member
 
 
+def get_person_link(guid: str) -> tuple[Optional[str], Optional[str]]:
+    """Get the tree and the handle of the person a user is linked to.
+
+    The tree is the user's tree, as stored, so it is empty for users of a
+    single-tree setup. Unknown users have no link.
+    """
+    try:
+        query = user_db.session.query(  # pylint: disable=no-member
+            User.tree, User.person_handle
+        )
+        row = query.filter_by(id=guid).one_or_none()
+    except StatementError:
+        # not a valid user ID
+        return None, None
+    if row is None:
+        return None, None
+    return row.tree, row.person_handle
+
+
+def move_person_links(tree: str, old_handle: str, new_handle: str) -> None:
+    """Link the users of a tree linked to a person to another person instead.
+
+    For person merges, where the person with `old_handle` is removed.
+    """
+    user_db.session.execute(  # pylint: disable=no-member
+        sa.update(User)
+        .where(_belongs_to_tree(tree), User.person_handle == old_handle)
+        .values(person_handle=new_handle)
+    )
+    user_db.session.commit()  # pylint: disable=no-member
+
+
 def get_role(guid: str) -> int:
     """Get the role of an existing user by GUID."""
     try:
@@ -231,8 +267,13 @@ def modify_user(
     email: Optional[str] = None,
     role: Optional[int] = None,
     tree: Optional[str] = None,
+    person_handle: Optional[str] = UNCHANGED,
 ) -> None:
-    """Modify an existing user."""
+    """Modify an existing user.
+
+    `person_handle` None removes the link to a person. When the user moves to
+    another tree, the link is removed unless a new one is given.
+    """
     query = user_db.session.query(User)  # pylint: disable=no-member
     user = query.filter_by(name=name).one()
     if name_new is not None:
@@ -251,7 +292,13 @@ def modify_user(
             user.token_version = (user.token_version or 0) + 1
         user.role = role
     if tree is not None:
+        # in a single-tree setup, an empty tree is the configured tree
+        if (tree or get_single_tree_id()) != (user.tree or get_single_tree_id()):
+            # the handle means nothing in another tree
+            user.person_handle = None
         user.tree = tree
+    if person_handle is not UNCHANGED:
+        user.person_handle = person_handle
     try:
         user_db.session.commit()  # pylint: disable=no-member
     except IntegrityError as exc:
@@ -329,6 +376,7 @@ def _get_user_detail(
         "full_name": user.fullname,
         "role": user.role,
         "tree": user.tree,
+        "person_handle": user.person_handle,
     }
     if include_guid:
         details["user_id"] = user.id
@@ -756,7 +804,6 @@ def get_api_key_auth_context(api_key_id: str, jti: str) -> Optional[Dict[str, An
 def get_all_user_details(
     tree: str | None,
     all_trees: bool = False,
-    include_treeless=False,
     include_guid: bool = False,
     include_oidc_accounts: bool = False,
 ) -> List[Dict[str, Any]]:
@@ -771,12 +818,11 @@ def get_all_user_details(
     and that must not silently widen the query to every tree. Pass
     all_trees=True to say so explicitly.
 
-    If include_treeless is True, include also users with empty tree ID.
+    In a single-tree setup, the configured tree's users include the users
+    without a tree, see gramps_webapi.single_tree.
     If include_oidc_accounts is True, include OIDC provider information.
     """
-    users = _get_users_query(
-        tree=tree, all_trees=all_trees, include_treeless=include_treeless
-    ).all()
+    users = _get_users_query(tree=tree, all_trees=all_trees).all()
     return [
         _get_user_detail(
             user, include_guid=include_guid, include_oidc_accounts=include_oidc_accounts
@@ -788,7 +834,6 @@ def get_all_user_details(
 def get_user_details_page(
     tree: str | None,
     all_trees: bool = False,
-    include_treeless: bool = False,
     user_id: uuid.UUID | None = None,
     roles: Sequence[int] | None = None,
     page: int | None = None,
@@ -802,9 +847,7 @@ def get_user_details_page(
     additionally be filtered by ID and by role. If page is given, only that
     page of the result is returned; the count is always the total count.
     """
-    query = _get_users_query(
-        tree=tree, all_trees=all_trees, include_treeless=include_treeless
-    )
+    query = _get_users_query(tree=tree, all_trees=all_trees)
     if user_id is not None:
         query = query.filter(User.id == user_id)
     if roles is not None:
@@ -822,19 +865,28 @@ def get_user_details_page(
     return details, total_count
 
 
-def _get_users_query(tree: str | None, all_trees: bool, include_treeless: bool):
+def _get_users_query(tree: str | None, all_trees: bool):
     """Return a query for the users in scope, see get_all_user_details()."""
     query = user_db.session.query(User)  # pylint: disable=no-member
     if not all_trees:
-        # treat "" and NULL equally, like fill_tree()
-        is_treeless = coalesce(User.tree, "") == ""
         if not tree:
-            query = query.filter(is_treeless)
-        elif include_treeless:
-            query = query.filter(sa.or_(User.tree == tree, is_treeless))
+            query = query.filter(_is_treeless())
         else:
-            query = query.filter(User.tree == tree)
+            query = query.filter(_belongs_to_tree(tree))
     return query
+
+
+def _is_treeless():
+    """Return a filter for users without a tree."""
+    # treat "" and NULL equally, like fill_tree()
+    return coalesce(User.tree, "") == ""
+
+
+def _belongs_to_tree(tree: str):
+    """Return a filter for the users of a tree, see gramps_webapi.single_tree."""
+    if treeless_users_belong_to(tree):
+        return sa.or_(User.tree == tree, _is_treeless())
+    return User.tree == tree
 
 
 def get_permissions(username: str, tree: str | None) -> Set[str]:
@@ -854,15 +906,10 @@ def get_permissions(username: str, tree: str | None) -> Set[str]:
     return permissions
 
 
-def get_owner_emails(
-    tree: str, include_admins: bool = False, include_treeless: bool = False
-) -> List[str]:
+def get_owner_emails(tree: str, include_admins: bool = False) -> List[str]:
     """Get e-mail addresses of all tree owners (and optionally include site admins)."""
     query = user_db.session.query(User)  # pylint: disable=no-member
-    if include_treeless:
-        query = query.filter(sa.or_(User.tree == tree, User.tree.is_(None)))
-    else:
-        query = query.filter(User.tree == tree)
+    query = query.filter(_belongs_to_tree(tree))
     if include_admins:
         query = query.filter(sa.or_(User.role == ROLE_OWNER, User.role == ROLE_ADMIN))
     else:
@@ -882,7 +929,7 @@ def get_number_users(
     if roles is not None:
         query = query.filter(User.role.in_(roles))
     if tree is not None:
-        query = query.filter_by(tree=tree)
+        query = query.filter(_belongs_to_tree(tree))
     return query.count()
 
 
@@ -1277,6 +1324,8 @@ class User(user_db.Model):  # type: ignore
     token_version: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default="0"
     )
+    # handle of the person in the user's tree that this user is; set by owners
+    person_handle: Mapped[str | None] = mapped_column(sa.String)
 
     def __repr__(self):
         """Return string representation of instance."""

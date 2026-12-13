@@ -25,7 +25,6 @@ import os
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
-from gettext import gettext as _
 from http import HTTPStatus
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -45,6 +44,7 @@ from gramps_webapi.api.search.indexer import SearchIndexer
 from ..auth import TaskTree, get_owner_emails, user_db
 from ..blog import ensure_publication_date
 from ..const import GRAMPS_OBJECT_PLURAL
+from ..i18n import get_translation
 from ..undodb import migrate as migrate_undodb
 from ..util.task_state import (
     LOCK_BACKUP,
@@ -75,6 +75,7 @@ from .emails import (
     email_magic_login,
     email_new_user,
     email_reset_pw,
+    email_welcome,
     invitation_text,
 )
 from .export import prepare_options, run_export
@@ -270,6 +271,7 @@ def send_email_invitation(email: str, token: str, tree_id: str | None = None):
 @shared_task()
 def send_email_magic_login(email: str, token: str):
     """Send a short-lived, one-time sign-in link."""
+    _ = get_translation(None).gettext
     base_url = get_config("BASE_URL").rstrip("/")
     body, body_html = email_magic_login(base_url=base_url, token=token)
     send_email(
@@ -281,22 +283,52 @@ def send_email_magic_login(email: str, token: str):
 
 
 @shared_task()
-def send_email_reset_password(email: str, user_name: str, token: str):
+def send_email_reset_password(
+    email: str, user_name: str, token: str, locale: Optional[str] = None
+):
     """Send an email for password reset."""
+    _ = get_translation(locale).gettext
     base_url = get_config("BASE_URL").rstrip("/")
     body, body_html = email_reset_pw(
-        base_url=base_url, user_name=user_name, token=token
+        base_url=base_url, user_name=user_name, token=token, locale=locale
     )
     subject = _("Reset your Gramps password")
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
 
 
 @shared_task()
-def send_email_confirm_email(email: str, user_name: str, token: str):
+def send_email_welcome(
+    email: str,
+    user_name: str,
+    inviter: str,
+    token: str,
+    days: int,
+    locale: Optional[str] = None,
+):
+    """Send a welcome e-mail to a user created by somebody else."""
+    _ = get_translation(locale).gettext
+    base_url = get_config("BASE_URL").rstrip("/")
+    body, body_html = email_welcome(
+        base_url=base_url,
+        user_name=user_name,
+        inviter=inviter,
+        token=token,
+        days=days,
+        locale=locale,
+    )
+    subject = _("Welcome to Gramps Web")
+    send_email(subject=subject, body=body, to=[email], body_html=body_html)
+
+
+@shared_task()
+def send_email_confirm_email(
+    email: str, user_name: str, token: str, locale: Optional[str] = None
+):
     """Send an email to confirm an e-mail address."""
+    _ = get_translation(locale).gettext
     base_url = get_config("BASE_URL").rstrip("/")
     body, body_html = email_confirm_email(
-        base_url=base_url, user_name=user_name, token=token
+        base_url=base_url, user_name=user_name, token=token, locale=locale
     )
     subject = _("Confirm your e-mail address")
     send_email(subject=subject, body=body, to=[email], body_html=body_html)
@@ -309,17 +341,21 @@ def send_email_new_user(
     email: str,
     tree: str,
     include_admins: bool,
-    include_treeless: bool,
+    include_treeless: bool | None = None,
 ):
-    """Send an email to owners to notify of a new registered user."""
+    """Send an email to owners to notify of a new registered user.
+
+    `include_treeless` is ignored and only accepted for tasks queued by an
+    earlier version: get_owner_emails() decides that by itself now.
+    """
+    # the owners' languages are unknown, so this e-mail stays in English
+    _ = get_translation(None).gettext
     base_url = get_config("BASE_URL").rstrip("/")
     body = email_new_user(
         base_url=base_url, username=username, fullname=fullname, email=email
     )
     subject = _("New registered user")
-    emails = get_owner_emails(
-        tree=tree, include_admins=include_admins, include_treeless=include_treeless
-    )
+    emails = get_owner_emails(tree=tree, include_admins=include_admins)
     if emails:
         send_email(subject=subject, body=body, to=emails)
 
@@ -1289,6 +1325,7 @@ def process_chat(
     allow_write_proposals: bool = False,
     images: list[str] | None = None,
     previous_proposal: str | None = None,
+    client: str | None = None,
 ) -> dict[str, Any]:
     """Process a chat query with the AI agent.
 
@@ -1297,7 +1334,9 @@ def process_chat(
     returned by `normalize_image`; they are not kept in the returned history.
     `previous_proposal` is "applied" if the user applied changes proposed in
     any earlier answer since the last prompt, and "not_applied" if nothing
-    was applied and the previous answer had a proposal.
+    was applied and the previous answer had a proposal. `client` is the
+    name and version of the app the user chats in, from its Gramps-Client
+    header.
     """
     # import here to avoid error if AI dependencies are not installed
     from pydantic_ai import ModelMessagesTypeAdapter
@@ -1306,6 +1345,7 @@ def process_chat(
         answer_with_agent,
         clean_answer,
         extract_metadata_from_result,
+        user_person_instructions,
     )
     from gramps_webapi.api.llm.deps import Proposal
     from gramps_webapi.api.llm.images import strip_images
@@ -1333,6 +1373,8 @@ def process_chat(
         proposal=proposal,
         images=images,
         previous_proposal=previous_proposal,
+        client=client,
+        user_person=user_person_instructions(tree, include_private, user_id),
     )
     # charged here rather than by the endpoint, so a chat run on the task
     # queue is charged too; each image is sent with every model request of

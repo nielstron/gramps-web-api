@@ -29,11 +29,12 @@ from flask import Flask, abort, g, send_from_directory
 from flask_compress import Compress
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, verify_jwt_in_request
-from flask_jwt_extended.exceptions import WrongTokenError
+from flask_jwt_extended.exceptions import JWTExtendedException
 from gramps.gen.config import config as gramps_config
 from gramps.gen.config import set as setconfig
 from gramps.gen.db.utils import get_dbid_from_path
 from gramps.gen.errors import HandleError
+from jwt.exceptions import PyJWTError
 from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -64,10 +65,10 @@ from .api.util import close_db, get_tree_from_jwt, release_tree_write_lock
 from .auth import user_db
 from .auth.oidc import init_oidc
 from .config import DefaultConfig, JWTConfig
-from .const import API_PREFIX, ENV_CONFIG_FILE, TREE_MULTI, VERSION
-from .dbmanager import WebDbManager
+from .const import API_PREFIX, ENV_CONFIG_FILE, VERSION
 from .future_gramps import apply_patches as apply_future_gramps_patches
 from .sentry import init_sentry
+from .single_tree import init_single_tree
 from .util import pin_postgres_driver, set_gramps_resources_env
 from .util.celery import create_celery
 
@@ -151,21 +152,10 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
         app.logger.info("Sentry error reporting enabled.")
 
     tree_backend = None
-    if app.config["TREE"] != TREE_MULTI:
-        if app.config.get("TREE_ID"):
-            # TREE_ID takes precedence: identify tree by dirname, never by name
-            dbmgr = WebDbManager(
-                dirname=app.config["TREE_ID"],
-                create_if_missing=False,
-                ignore_lock=app.config["IGNORE_DB_LOCK"],
-            )
-        else:
-            # legacy: identify tree by display name
-            dbmgr = WebDbManager(
-                name=app.config["TREE"],
-                create_if_missing=True,
-                ignore_lock=app.config["IGNORE_DB_LOCK"],
-            )
+    # resolve the single-tree setup's tree ID once; None in multi-tree setups
+    dbmgr = init_single_tree(app)
+    is_multi_tree = dbmgr is None
+    if dbmgr is not None:
         tree_backend = get_dbid_from_path(dbmgr.path)
 
     for deprecation in check_deprecations(app.config, tree_backend=tree_backend):
@@ -175,14 +165,14 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
             deprecation["removed_in"],
         )
 
-    if app.config["TREE"] == TREE_MULTI and not app.config["MEDIA_PREFIX_TREE"]:
+    if is_multi_tree and not app.config["MEDIA_PREFIX_TREE"]:
         warnings.warn(
             "You have enabled multi-tree support, but `MEDIA_PREFIX_TREE` is "
             "set to `False`. This is strongly discouraged as it exposes media "
             "files to users belonging to different trees!"
         )
 
-    if app.config["TREE"] == TREE_MULTI and app.config["NEW_DB_BACKEND"] != "sqlite":
+    if is_multi_tree and app.config["NEW_DB_BACKEND"] != "sqlite":
         # needed in case a new postgres tree is to be created
         gramps_config.set("database.host", app.config["POSTGRES_HOST"])
         gramps_config.set("database.port", str(app.config["POSTGRES_PORT"]))
@@ -377,8 +367,10 @@ def create_app(config: Optional[Dict[str, Any]] = None, config_from_env: bool = 
             if verify_jwt_in_request(optional=True) is None:
                 # for requests without JWT, do nothing
                 return None
-        except WrongTokenError:
-            # for the refresh token endpoint, this will fail
+        except (JWTExtendedException, PyJWTError):
+            # e.g. a refresh token, or an expired or broken one: no telemetry.
+            # Endpoints check tokens themselves, and some (like the reset
+            # password page) answer bad ones in their own way
             return None
         tree_id = get_tree_from_jwt()
         if not tree_id:

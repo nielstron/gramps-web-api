@@ -101,6 +101,7 @@ class DefaultConfig(object):
     NEW_DB_BACKEND = "sqlite"
     RATE_LIMIT_MEDIA_ARCHIVE = "1 per hour"
     REGISTRATION_DISABLED = False
+    WELCOME_LINK_EXPIRY_DAYS = 7  # validity of links in welcome e-mails
     LOG_LEVEL = "INFO"
     AI_ENABLED = True
     LLM_API_KEY = None
@@ -113,6 +114,8 @@ class DefaultConfig(object):
     LLM_SYSTEM_PROMPT = None
     LLM_ALLOW_WRITE_PROPOSALS = False
     LLM_VISION = False  # whether the model accepts images
+    # index of the documentation the assistant can read; empty to disable
+    LLM_DOCS_URL = "https://www.grampsweb.org/llms.txt"
     # ignored since semantic search was removed in 3.25.0, see deprecations.py
     VECTOR_EMBEDDING_MODEL = ""
     VECTOR_EMBEDDING_BASE_URL = None

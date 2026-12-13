@@ -58,6 +58,7 @@ from .resources.config import (
     EmailConfigResource,
     EmailTestResource,
 )
+from .resources.date_formats import DateFormatsResource
 from .resources.dna import DnaMatchParserResource, PersonDnaMatchesResource
 from .resources.events import EventResource, EventSpanResource, EventsResource
 from .resources.export_media import MediaArchiveFileResource, MediaArchiveResource
@@ -75,6 +76,7 @@ from .resources.filters import FilterResource, FiltersResource, FiltersResources
 from .resources.history import (
     ObjectHistoryResource,
     TransactionHistoryResource,
+    TransactionHistoryUsersResource,
     TransactionsHistoryResource,
     TransactionUndoResource,
 )
@@ -216,6 +218,7 @@ from .resources.user import (
     UserSettingsResource,
     UsersResource,
     UserTriggerResetPasswordResource,
+    UserWelcomeResource,
 )
 from .resources.user_merge import UserMergeResource
 from .resources.verify import VerifyResource
@@ -327,6 +330,12 @@ register_endpt(
     TransactionsHistoryResource,
     "/transactions/history/",
     "transactions_history",
+    tags=["Transactions"],
+)
+register_endpt(
+    TransactionHistoryUsersResource,
+    "/transactions/history/users/",
+    "transaction_history_users",
     tags=["Transactions"],
 )
 register_endpt(
@@ -951,6 +960,9 @@ register_endpt(HolidaysResource, "/holidays/", "holidays", tags=["Holidays"])
 register_endpt(MetadataResource, "/metadata/", "metadata", tags=["Metadata"])
 register_endpt(TreeUpdatesResource, "/tree/updates/", "tree_updates", tags=["Metadata"])
 register_endpt(
+    DateFormatsResource, "/date-formats/", "date_formats", tags=["Date Formats"]
+)
+register_endpt(
     MetadataResearcherResource,
     "/metadata/researcher/",
     "metadata_researcher",
@@ -1092,6 +1104,12 @@ register_endpt(
     UserTriggerResetPasswordResource,
     "/users/<string:user_name>/password/reset/trigger/",
     "trigger_reset_password",
+    tags=["Users"],
+)
+register_endpt(
+    UserWelcomeResource,
+    "/users/<string:user_name>/welcome/",
+    "user_welcome",
     tags=["Users"],
 )
 register_endpt(

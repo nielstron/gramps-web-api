@@ -40,6 +40,7 @@ from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from .deps import AgentDeps
+from .docs import DOCS_PROMPT, get_documentation
 from .propose import (
     WRITE_PROPOSALS_PROMPT,
     propose_change,
@@ -195,7 +196,7 @@ The filter tools take a `query`, a Python-like expression on the fields of the o
 
 MULTI-STEP LOOKUPS
 
-Call get_person, get_family, get_event, get_place, or get_note when you need details not in your current results. The links in tool results encode the object type in their path: `/person/ID` → get_person, `/family/ID` → get_family, `/event/ID` → get_event, `/place/ID` → get_place, `/note/ID` → get_note. Always use the matching tool for the link you are following. Records only show the beginning of their notes; call get_note when a note may contain the answer.
+Call get_person, get_family, get_event, get_place, or get_note when you need details not in your current results. The links in tool results encode the object type in their path: `/person/ID` → get_person, `/family/ID` → get_family, `/event/ID` → get_event, `/place/ID` → get_place, `/note/ID` → get_note. Always use the matching tool for the link you are following. Records only show the beginning of their notes; call get_note when a note may contain the answer. The number of lookups per question is limited: when you need several records that do not depend on each other, request them all in the same step.
 
 
 RELATIONSHIP QUERIES
@@ -240,12 +241,18 @@ def _has_provider_prefix(model_name: str) -> bool:
     return True
 
 
+def _user_person_instructions(ctx: RunContext[AgentDeps]) -> str:
+    """Tell the model who in the tree the user is, if known."""
+    return ctx.deps.user_person or ""
+
+
 def create_agent(
     model_name: str,
     base_url: str | None = None,
     system_prompt_override: str | None = None,
     allow_write_proposals: bool = False,
     api_key: str | None = None,
+    allow_docs: bool = False,
 ) -> Agent[AgentDeps, str]:
     """Create a Pydantic AI agent with the specified model.
 
@@ -264,6 +271,8 @@ def create_agent(
         allow_write_proposals: Whether to add the tools that propose changes,
             and their instructions to the system prompt
         api_key: API key for an OpenAI-compatible provider.
+        allow_docs: Whether to add the tool that reads the documentation,
+            and its instructions to the system prompt
 
     Returns:
         A configured Pydantic AI agent
@@ -302,6 +311,8 @@ def create_agent(
     )
     if allow_write_proposals:
         system_prompt += WRITE_PROPOSALS_PROMPT
+    if allow_docs:
+        system_prompt += DOCS_PROMPT
 
     agent = Agent(
         model,
@@ -309,6 +320,8 @@ def create_agent(
         system_prompt=system_prompt,
         capabilities=[ProcessHistory(_compact_history)],
     )
+    # dynamic, so that a custom LLM_SYSTEM_PROMPT gets it, too
+    agent.instructions(_user_person_instructions)
     agent.tool(get_current_date)
     agent.tool(search_genealogy_database)
     agent.tool(get_person)
@@ -319,6 +332,8 @@ def create_agent(
     agent.tool(filter_people)
     agent.tool(filter_events)
     agent.tool(filter_families)
+    if allow_docs:
+        agent.tool(get_documentation)
     if allow_write_proposals:
         # invalid arguments are returned to the model, which may need a few
         # attempts to get the format right

@@ -53,8 +53,9 @@ from ...auth.const import (
     PERM_UPGRADE_TREE_SCHEMA,
     PERM_VIEW_OTHER_TREE,
 )
-from ...const import TREE_CONFIG_MAX_BYTES, TREE_MULTI
+from ...const import TREE_CONFIG_MAX_BYTES
 from ...dbmanager import WebDbManager
+from ...single_tree import is_single_tree
 from ..auth import has_permissions, require_permissions
 from ..tasks import (
     AsyncResult,
@@ -159,7 +160,7 @@ class TreesResource(ProtectedResource):
     @api_blueprint.arguments(TreeCreateBodyArgs, location="json")
     def post(self, args):
         """Create a new tree."""
-        if current_app.config["TREE"] != TREE_MULTI:
+        if is_single_tree():
             abort_with_message(405, "Not allowed in single-tree setup")
         require_permissions([PERM_ADD_TREE])
         tree_id = str(uuid.uuid4())
@@ -250,9 +251,7 @@ class TreeResource(ProtectedResource):
             raise  # unreachable; satisfies type checker
         rv = {}
         if args.get("name") is not None:
-            if current_app.config["TREE"] != TREE_MULTI and not current_app.config.get(
-                "TREE_ID"
-            ):
+            if is_single_tree() and not current_app.config.get("TREE_ID"):
                 abort_with_message(
                     405,
                     "Renaming a tree requires the TREE_ID config option to be set "
@@ -289,7 +288,7 @@ class DisableEnableTreeResource(ProtectedResource):
 
     def _post_disable_enable_tree(self, tree_id: str, disabled: bool):
         """Disable or enable a tree."""
-        if current_app.config["TREE"] != TREE_MULTI:
+        if is_single_tree():
             abort_with_message(405, "Not allowed in single-tree setup")
         if tree_id == "-":
             # own tree

@@ -30,7 +30,7 @@ import re
 from functools import lru_cache
 from hashlib import sha256
 from http import HTTPStatus
-from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Literal, Optional, TypeAlias, TypeVar, Union, cast
 
 import gramps
 import gramps.gen.lib
@@ -44,8 +44,6 @@ from gramps.gen.db import KEY_TO_CLASS_MAP, DbTxn
 from gramps.gen.db.base import DbReadBase, DbWriteBase
 from gramps.gen.db.dbconst import TXNADD, TXNDEL, TXNUPD
 from gramps.gen.db.utils import make_database
-from gramps.gen.display.name import NameDisplay
-from gramps.gen.display.name import displayer as default_name_displayer
 from gramps.gen.display.place import PlaceDisplay
 from gramps.gen.errors import HandleError
 from gramps.gen.lib import (
@@ -69,6 +67,7 @@ from gramps.gen.lib.primaryobj import BasicPrimaryObject as GrampsObject
 from gramps.gen.plug import BasePluginManager
 from gramps.gen.relationship import get_relationship_calculator
 from gramps.gen.soundex import soundex
+from gramps.gen.types import FamilyHandle, PersonHandle
 from gramps.gen.utils.db import (
     get_birth_or_fallback,
     get_death_or_fallback,
@@ -82,8 +81,15 @@ from gramps.gen.utils.place import conv_lat_lon
 
 from ...const import DISABLED_IMPORTERS, SEX_FEMALE, SEX_MALE, SEX_OTHER, SEX_UNKNOWN
 from ...blog import ensure_publication_date
+from ...future_gramps.relationship_path import (
+    FamilyLinkGraph,
+    LinkType,
+    _label,
+    _parse_blood,
+)
 from ...types import FilenameOrPath, Handle, TransactionJson
 from ..media import get_media_handler
+from ..name_format import format_name, format_person_name, get_name_displayer
 from ..util import (
     ImportUser,
     UserTaskProgress,
@@ -234,7 +240,10 @@ def get_sex_profile(person: Person) -> str:
 
 
 def get_family_name_localized(
-    family: Family, db_handle: DbReadBase, locale: GrampsLocale = glocale
+    family: Family,
+    db_handle: DbReadBase,
+    locale: GrampsLocale = glocale,
+    name_format: Optional[str] = None,
 ) -> str:
     """
     Get a localized family name for display.
@@ -246,6 +255,7 @@ def get_family_name_localized(
         family: The Family object
         db_handle: Database handle
         locale: The locale to use for translation (default: server locale)
+        name_format: Optional Gramps name format string for the spouses' names
 
     Returns:
         A formatted family name string with proper locale translation
@@ -261,17 +271,17 @@ def get_family_name_localized(
         mother = get_person_by_handle(db_handle, mother_handle) or None
 
     if father and mother:
-        fname = default_name_displayer.display(father)
-        mname = default_name_displayer.display(mother)
+        fname = format_person_name(father, name_format)
+        mname = format_person_name(mother, name_format)
         # Use the provided locale for translation instead of server default
         return locale.translation.gettext("%(father)s and %(mother)s") % {
             "father": fname,
             "mother": mname,
         }
     if father:
-        return default_name_displayer.display(father)
+        return format_person_name(father, name_format)
     if mother:
-        return default_name_displayer.display(mother)
+        return format_person_name(mother, name_format)
     return locale.translation.gettext("unknown")
 
 
@@ -280,6 +290,7 @@ def get_participant_from_event_localized(
     event_handle: Handle,
     locale: GrampsLocale = glocale,
     all_: bool = False,
+    name_format: Optional[str] = None,
 ) -> str:
     """
     Get the participant name(s) from an event with proper locale translation.
@@ -292,6 +303,7 @@ def get_participant_from_event_localized(
         event_handle: Handle of the event
         locale: The locale to use for translation (default: server locale)
         all_: If True, return all participants; if False, add ellipsis for multiple
+        name_format: Optional Gramps name format string for participant names
 
     Returns:
         A formatted string of participant name(s)
@@ -319,11 +331,11 @@ def get_participant_from_event_localized(
             if event_handle == event_ref.ref and event_ref.get_role().is_primary():
                 if participant:
                     if all_:
-                        participant += f", {default_name_displayer.display(person)}"
+                        participant += f", {format_person_name(person, name_format)}"
                     else:
                         ellipses = True
                 else:
-                    participant = default_name_displayer.display(person)
+                    participant = format_person_name(person, name_format)
                 break
         if ellipses:
             break
@@ -342,13 +354,16 @@ def get_participant_from_event_localized(
             if event_handle == event_ref.ref and event_ref.get_role().is_family():
                 if participant:
                     if all_:
-                        participant += (
-                            f", {get_family_name_localized(family, db_handle, locale)}"
+                        family_name = get_family_name_localized(
+                            family, db_handle, locale, name_format=name_format
                         )
+                        participant += f", {family_name}"
                     else:
                         ellipses = True
                 else:
-                    participant = get_family_name_localized(family, db_handle, locale)
+                    participant = get_family_name_localized(
+                        family, db_handle, locale, name_format=name_format
+                    )
                 break
         if ellipses:
             break
@@ -527,12 +542,17 @@ def get_event_participants_profile_for_handle(
 
 
 def get_event_summary_from_object(
-    db_handle: DbReadBase, event: Event, locale: GrampsLocale = glocale
+    db_handle: DbReadBase,
+    event: Event,
+    locale: GrampsLocale = glocale,
+    name_format: Optional[str] = None,
 ):
     """Get a summary of an Event."""
     handle = event.get_handle()
     try:
-        participant = get_participant_from_event_localized(db_handle, handle, locale)
+        participant = get_participant_from_event_localized(
+            db_handle, handle, locale, name_format=name_format
+        )
     except HandleError:
         # Bad handle in database - return event type only
         participant = ""
@@ -624,7 +644,9 @@ def get_event_profile_for_object(
         "date": display_date(event.date, locale),
         "place": pd.display_event(db_handle, event),
         "place_name": get_place_name_for_event(db_handle, event),
-        "summary": get_event_summary_from_object(db_handle, event, locale=locale),
+        "summary": get_event_summary_from_object(
+            db_handle, event, locale=locale, name_format=name_format
+        ),
     }
     if role is not None:
         result["role"] = role
@@ -896,6 +918,30 @@ def get_place_profile_for_handle(
     )
 
 
+def get_person_name_profile_for_object(
+    db_handle: DbReadBase,
+    person: Person,
+    locale: GrampsLocale = glocale,
+    name_format: str | None = None,
+) -> dict[str, Any]:
+    """Get the names-only person profile, which needs no database lookups."""
+    name_displayer = get_name_displayer(locale, db_handle.name_formats)
+    return {
+        "handle": person.handle,
+        "gramps_id": person.gramps_id,
+        "sex": get_sex_profile(person),
+        "name_given": name_displayer.display_given(person),
+        "name_surname": person.primary_name.get_surname(),
+        "name_display": format_person_name(person, name_format, name_displayer),
+        "name_suffix": person.primary_name.get_suffix(),
+        # aligned by index with person.alternate_names
+        "alternate_names_display": [
+            format_name(name, name_format, name_displayer)
+            for name in person.alternate_names
+        ],
+    }
+
+
 def get_person_profile_for_object(
     db_handle: DbReadBase,
     person: Person,
@@ -905,14 +951,18 @@ def get_person_profile_for_object(
     precision: int = 3,
 ) -> dict[str, Any]:
     """Get person profile given a Person."""
+    if args and all(arg == "name" for arg in args):
+        return get_person_name_profile_for_object(
+            db_handle, person, locale=locale, name_format=name_format
+        )
     options = []
     if "all" in args or "ratings" in args:
         options.append("ratings")
     birth, birth_event = get_birth_profile(
-        db_handle, person, args=options, locale=locale
+        db_handle, person, args=options, locale=locale, name_format=name_format
     )
     death, death_event = get_death_profile(
-        db_handle, person, args=options, locale=locale
+        db_handle, person, args=options, locale=locale, name_format=name_format
     )
     if "all" in args or "age" in args:
         options.append("age")
@@ -926,30 +976,16 @@ def get_person_profile_for_object(
                     precision=precision,
                     locale=locale,
                 )
-    name_displayer = NameDisplay(xlocale=locale)
-    name_displayer.set_name_format(db_handle.name_formats)
-    fmt_default = config.get("preferences.name-format")
-    name_displayer.set_default_format(fmt_default)
-    profile = {
-        "handle": person.handle,
-        "gramps_id": person.gramps_id,
-        "sex": get_sex_profile(person),
-        "birth": birth,
-        "death": death,
-        "name_given": name_displayer.display_given(person),
-        "name_surname": person.primary_name.get_surname(),
-        "name_display": (
-            name_displayer.format_str(person.get_primary_name(), name_format)
-            if name_format
-            else name_displayer.display(person)
-        ),
-        "name_suffix": person.primary_name.get_suffix(),
-        "name_title": get_person_academic_title(db_handle, person),
-        "addresses": [
-            {"date_str": locale.date_displayer.display(address.date)}
-            for address in person.address_list
-        ],
-    }
+    profile = get_person_name_profile_for_object(
+        db_handle, person, locale=locale, name_format=name_format
+    )
+    profile["name_title"] = get_person_academic_title(db_handle, person)
+    profile["birth"] = birth
+    profile["death"] = death
+    profile["addresses"] = [
+        {"date_str": locale.date_displayer.display(address.date)}
+        for address in person.address_list
+    ]
     if "all" in args or "span" in args:
         options.append("span")
     if "all" in args or "events" in args:
@@ -1083,10 +1119,10 @@ def get_family_profile_for_object(
     if "all" in args or "ratings" in args:
         options.append("ratings")
     marriage, marriage_event = get_marriage_profile(
-        db_handle, family, args=options, locale=locale
+        db_handle, family, args=options, locale=locale, name_format=name_format
     )
     divorce, divorce_event = get_divorce_profile(
-        db_handle, family, args=options, locale=locale
+        db_handle, family, args=options, locale=locale, name_format=name_format
     )
     if "all" in args or "span" in args:
         if marriage_event is not None:
@@ -2248,6 +2284,165 @@ def filter_missing_files(objects: list[Media]) -> list[Media]:
     return [obj for obj in objects if obj.handle not in handles_existing]
 
 
+# A person's ancestor, or a family without recorded parents standing in for
+# them, by the family's handle (see `_Ancestry`)
+_Ancestor: TypeAlias = Union[PersonHandle, FamilyHandle]
+
+
+def _parents(
+    graph: FamilyLinkGraph, person: PersonHandle
+) -> list[tuple[_Ancestor, bool, bool]]:
+    """Return a person's parents as (ancestor, birth child, is a person).
+
+    A parent family without recorded parents is returned instead of its
+    parents. `FamilyLinkGraph` has no public way to get a person's parent
+    families, so this reads its private data.
+    """
+    graph.read([person])
+    birth: dict[_Ancestor, bool] = {}
+    families: set[_Ancestor] = set()
+    for family, mother_birth, father_birth in graph._parent_families.get(person, []):
+        father, mother, _ = graph._families[family]
+        if father is None and mother is None:
+            birth[family] = mother_birth and father_birth
+            families.add(family)
+        for parent, parent_birth in ((father, father_birth), (mother, mother_birth)):
+            if parent:
+                birth[parent] = birth.get(parent, False) or parent_birth
+    return [
+        (ancestor, birth[ancestor], ancestor not in families)
+        for ancestor in sorted(birth)
+    ]
+
+
+def _in_family_of(
+    graph: FamilyLinkGraph,
+    ancestor: _Ancestor,
+    child1: PersonHandle,
+    child2: PersonHandle,
+) -> bool:
+    """Return True if two children share a parent family in which the ancestor
+    is a parent, or which the ancestor stands in for.
+
+    Reads the private data of `FamilyLinkGraph`, like `_parents`.
+    """
+    graph.read([child1])
+    for family, _, _ in graph._parent_families.get(child1, []):
+        father, mother, children = graph._families[family]
+        if child2 in children and ancestor in (family, father, mother):
+            return True
+    return False
+
+
+class _Ancestry:
+    """A person's ancestors, by the generations up to them.
+
+    Children of a family without recorded parents are siblings all the same,
+    as in Gramps, so such a family is an ancestor one generation up, in place
+    of the parents. It never ends up in a labelled chain: both lines leave it
+    through children of that family, which becomes a sibling step.
+    """
+
+    def __init__(self, handle: PersonHandle) -> None:
+        self.generations: dict[_Ancestor, int] = {handle: 0}
+        # ancestor -> (child, is their birth child) on shortest lines down
+        self.children: dict[_Ancestor, list[tuple[_Ancestor, bool]]] = {}
+        # ancestor -> whether a shortest line down has only birth links
+        self.birth_line: dict[_Ancestor, bool] = {handle: True}
+        # the people found in the last generation, whose parents are next
+        self.layer: list[PersonHandle] = [handle]
+
+    def add(
+        self, child: PersonHandle, parent: _Ancestor, birth: bool, generation: int
+    ) -> bool:
+        """Add the parent of a child in the generation below. Return True if
+        the parent is new."""
+        known = self.generations.get(parent)
+        if known is not None and known < generation:
+            return False  # not on a shortest line through this child
+        self.children.setdefault(parent, []).append((child, birth))
+        self.birth_line[parent] = self.birth_line.get(parent, False) or (
+            birth and self.birth_line[child]
+        )
+        if known is None:
+            self.generations[parent] = generation
+            return True
+        return False
+
+    def line_down(self, ancestor: _Ancestor) -> list[_Ancestor]:
+        """Return a shortest line from an ancestor down to the person.
+
+        Like Gramps, it prefers a line with only birth links. Choosing a
+        birth child at each step isn't enough: the line through a birth
+        child can still have an adoption further down.
+        """
+        line = [ancestor]
+        while self.generations[line[-1]] > 0:
+            children = sorted(self.children[line[-1]])
+            line.append(
+                next(
+                    (
+                        child
+                        for child, birth in children
+                        if birth and self.birth_line[child]
+                    ),
+                    children[0][0],
+                )
+            )
+        return line
+
+
+def _nearest_common_ancestors(
+    graph: FamilyLinkGraph,
+    handle1: PersonHandle,
+    handle2: PersonHandle,
+    depth: int,
+) -> tuple[_Ancestry, _Ancestry, list[_Ancestor]]:
+    """Find the common ancestors with the fewest generations in all.
+
+    Returns each person's ancestry and the nearest common ancestors, in
+    handle order. A person can be the other's common ancestor. The
+    ancestries are complete up to the nearest common ancestors.
+
+    Goes up both trees together, one generation at a time and fewer than
+    `depth` generations, and stops once the nearest common ancestors are
+    known, so close relatives don't need all ancestors up to `depth`.
+    """
+    ancestry1, ancestry2 = _Ancestry(handle1), _Ancestry(handle2)
+    # the fewest generations in all to a common ancestor found so far
+    rank: int | None = None
+    for generation in range(1, depth):
+        # A common ancestor not found yet is at least this many generations
+        # up on one side. Stopping only when the best found is fewer keeps
+        # all the common ancestors that tie with it, to choose between them.
+        if rank is not None and rank < generation:
+            break
+        if not ancestry1.layer and not ancestry2.layer:
+            break
+        graph.read([*ancestry1.layer, *ancestry2.layer])
+        for ancestry, other in ((ancestry1, ancestry2), (ancestry2, ancestry1)):
+            next_layer = []
+            for person in ancestry.layer:
+                for parent, birth, is_person in _parents(graph, person):
+                    if not ancestry.add(person, parent, birth, generation):
+                        continue
+                    if is_person:
+                        next_layer.append(parent)
+                    other_generation = other.generations.get(parent)
+                    if other_generation is not None and (
+                        rank is None or generation + other_generation < rank
+                    ):
+                        rank = generation + other_generation
+            ancestry.layer = next_layer
+    nearest = sorted(
+        ancestor
+        for ancestor, generation in ancestry1.generations.items()
+        if ancestor in ancestry2.generations
+        and generation + ancestry2.generations[ancestor] == rank
+    )
+    return ancestry1, ancestry2, nearest
+
+
 def get_one_relationship(
     db_handle: DbReadBase,
     person1: Person,
@@ -2255,22 +2450,92 @@ def get_one_relationship(
     depth: int,
     locale: GrampsLocale = glocale,
 ) -> tuple[str, int, int]:
-    """Get a relationship string and the number of generations between the people."""
+    """Get the most relevant relationship like Gramps' `get_one_relationship`.
+
+    Returns the relationship string and the number of generations from each
+    person to the common ancestor, which are -1 for partners, the same person
+    and unrelated people. A common ancestor must be fewer than `depth`
+    generations away from either person.
+
+    Like Gramps, it looks for common ancestors, but it reads only the
+    ancestors of the two people, a generation at a time, rather than the
+    whole tree. The relationship is labelled as for /relations/.../paths.
+    """
+    # Only used for the relationship strings and codes of the locale's
+    # language; the search is done below.
     calc = get_relationship_calculator(reinit=True, clocale=locale)
-    # the relationship calculation can be slow when depth is set to a large value
-    # even when the relationship path is short. To avoid this, we are iterating
-    # trying once with depth = 5
-    if depth > 5:
-        calc.set_depth(5)
-        rel_string, dist_orig, dist_other = calc.get_one_relationship(
-            db_handle, person1, person2, extra_info=True, olocale=locale
-        )
-        if dist_orig > -1:
-            return rel_string, dist_orig, dist_other
-    calc.set_depth(depth)
-    return calc.get_one_relationship(
-        db_handle, person1, person2, extra_info=True, olocale=locale
+    calc._locale = locale  # as set by get_one_relationship, used by is_spouse
+
+    # Like Gramps, partners are reported as partners even if also related by
+    # blood. The search below only follows parent links.
+    if person1.handle == person2.handle:
+        return "", -1, -1
+    spouse_string = calc.is_spouse(db_handle, person1, person2)
+    if spouse_string:
+        return spouse_string, -1, -1
+
+    graph = FamilyLinkGraph.from_db(db_handle)
+    ancestry1, ancestry2, nearest = _nearest_common_ancestors(
+        graph, PersonHandle(person1.handle), PersonHandle(person2.handle), depth
     )
+    if not nearest:
+        return "", -1, -1
+
+    best = None
+    for ancestor in nearest:
+        line1 = ancestry1.line_down(ancestor)
+        line2 = ancestry2.line_down(ancestor)
+        # The chain from person1 up and down to person2, in the shape of a
+        # blood path from find_connections. When the two lines leave the
+        # ancestor through children of one of the ancestor's families, a
+        # sibling step replaces the ancestor, so that the relationship is
+        # through that family (full siblings, first cousins, ...) rather than
+        # one parent.
+        through_family = (
+            len(line1) > 1
+            and len(line2) > 1
+            and _in_family_of(graph, ancestor, line1[1], line2[1])
+        )
+        if through_family:
+            people = line1[:0:-1] + line2[1:]
+            links = (
+                [LinkType.PARENT] * (len(line1) - 2)
+                + [LinkType.SIBLING]
+                + [LinkType.CHILD] * (len(line2) - 2)
+            )
+        else:
+            people = line1[::-1] + line2[1:]
+            links = [LinkType.PARENT] * (len(line1) - 1) + [LinkType.CHILD] * (
+                len(line2) - 1
+            )
+        # A family standing in for parents is replaced by a sibling step, and
+        # the chain has the shape of a blood path, so neither check should
+        # fail; if unexpected data makes one fail, skip the ancestor.
+        if not all(person in graph for person in people):
+            continue
+        parsed = _parse_blood(calc, graph, people, links)
+        if parsed is None:
+            continue
+        generations1, generations2, rel_a, rel_b = parsed
+        # Like Gramps, among ancestors tied on the fewest generations prefer
+        # a direct line, then birth over step or adoptive, then a couple over
+        # one parent (first cousin over half first cousin). Gramps' remaining
+        # order depends on its search, so prefer the more even split, then
+        # fewer generations on person1's side, rather than handle order.
+        key = (
+            generations1 > 0 and generations2 > 0,
+            not (calc.only_birth(rel_a) and calc.only_birth(rel_b)),
+            not through_family,
+            max(generations1, generations2),
+            generations1,
+        )
+        if best is None or key < best[0]:
+            best = (key, people, links, generations1, generations2)
+    if best is None:
+        return "", -1, -1
+    _, people, links, generations1, generations2 = best
+    label = _label(calc, db_handle, graph, people, links) or ""
+    return label, generations1, generations2
 
 
 def get_importers(extension: str | None = None):

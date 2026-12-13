@@ -97,6 +97,23 @@ def test_normalize_keeps_small_images_and_flattens_alpha():
     assert img.getpixel((5, 5)) == (255, 255, 255)
 
 
+def test_normalize_scales_16bit_grayscale():
+    """16-bit grayscale is scaled to 8 bits, not clamped to white or rejected."""
+    gradient = Image.linear_gradient("L").resize((4000, 256)).convert("I")
+    png = _encode(gradient.point(lambda p: p * 257).convert("I;16"), "PNG")
+    img = _decode(normalize_image(png)).convert("L")
+    assert img.getpixel((img.width // 2, 0)) < 20
+    assert img.getpixel((img.width // 2, img.height - 1)) > 240
+
+
+def test_normalize_flattens_16bit_transparency():
+    """The transparent color of a 16-bit grayscale image becomes white."""
+    image = Image.new("I;16", (10, 10), 1000)
+    image.info["transparency"] = 1000
+    img = _decode(normalize_image(_encode(image, "PNG")))
+    assert img.getpixel((5, 5)) == (255, 255, 255)
+
+
 def test_normalize_accepts_data_url():
     """Data URLs, as read by browsers, are accepted."""
     data = _encode(Image.new("L", (8, 8)), "GIF")
@@ -244,6 +261,10 @@ def test_images_reach_the_model_but_not_the_history(app, monkeypatch):
         "gramps_webapi.api.tasks.update_usage_ai",
         lambda new, tree: charged.append(new),
     )
+    # the minimal app has no user database
+    monkeypatch.setattr(
+        "gramps_webapi.api.llm.user_person_instructions", lambda *args: None
+    )
 
     with app.app_context():
         result = process_chat(
@@ -302,6 +323,10 @@ def test_files_in_history_responses_are_stripped(app, monkeypatch):
     monkeypatch.setattr(
         "gramps_webapi.api.tasks.update_usage_ai",
         lambda new, tree: charged.append(new),
+    )
+    # the minimal app has no user database
+    monkeypatch.setattr(
+        "gramps_webapi.api.llm.user_person_instructions", lambda *args: None
     )
     image = BinaryContent(data=b"image", media_type="image/png")
     history = ModelMessagesTypeAdapter.dump_json(
