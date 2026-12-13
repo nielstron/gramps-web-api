@@ -231,6 +231,36 @@ def test_update_and_delete(indexer):
     assert indexer.count(include_private=True) == 2
 
 
+def test_handle_shared_by_two_types(indexer):
+    """Gramps handles are only unique per type; a shared one broke builds."""
+    handle = "548a52c8-fb4c-5cb0-ae90-a85b24d1fdf5"
+    source = ObjectRows(handle, "source", False, 1.0, [_doc("Nachruf Waurick")])
+    citation = ObjectRows(handle, "citation", False, 2.0, [_doc("Seite 429")])
+    # one chunk, as in a full build
+    indexer._add_objects([source, citation])
+    _, hits = indexer.search("nachruf OR seite", page=1, pagesize=10)
+    assert sorted((hit["handle"], hit["object_type"]) for hit in hits) == [
+        (handle, "citation"),
+        (handle, "source"),
+    ]
+    assert indexer.count(include_private=True) == 2
+    # updating or deleting one of them leaves the other alone
+    indexer._add_objects([ObjectRows(handle, "source", False, 3.0, [_doc("neu")])])
+    assert found(indexer, "seite") == {handle}
+    indexer.delete_object(handle, "Citation")
+    assert found(indexer, "seite") == set()
+    assert found(indexer, "neu") == {handle}
+    # a person and a family with one handle: expansions use the right one
+    indexer._add_objects(
+        [person("X1", "Anna Weber", events=[("E1", False)]), family("X1"), event("E1", "x")]
+    )
+    _, hits = indexer.search("weber", page=1, pagesize=10)
+    assert sorted((hit["handle"], hit["object_type"]) for hit in hits) == [
+        ("E1", "event"),
+        ("X1", "person"),
+    ]
+
+
 def test_direct_matches_rank_first(indexer):
     indexer._add_objects(
         [

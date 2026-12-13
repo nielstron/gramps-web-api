@@ -38,7 +38,9 @@ from sqlalchemy import event
 from ...util import pin_postgres_driver
 
 # increase after any change of what is indexed or of the tables
-SCHEMA_VERSION = 1
+# 2: objects are identified by type and handle: Gramps handles are only unique
+#    per object type, and a handle used by two types made full builds fail
+SCHEMA_VERSION = 2
 
 _engines: dict[str, sa.Engine] = {}
 _lock = threading.Lock()
@@ -59,6 +61,7 @@ search_doc = sa.Table(
     "search_doc",
     _metadata,
     sa.Column("tree", sa.Text),
+    sa.Column("obj_type", sa.Text),
     sa.Column("handle", sa.Text),
     sa.Column("kind", sa.Text),
     sa.Column("variant", sa.Text),
@@ -69,6 +72,7 @@ search_ref = sa.Table(
     "search_ref",
     _metadata,
     sa.Column("tree", sa.Text),
+    sa.Column("from_type", sa.Text),
     sa.Column("from_handle", sa.Text),
     sa.Column("to_handle", sa.Text),
     sa.Column("kind", sa.Text),
@@ -87,11 +91,13 @@ CREATE TABLE IF NOT EXISTS search_obj (
     obj_type TEXT NOT NULL,
     private BOOLEAN NOT NULL,
     change {float} NOT NULL,
-    PRIMARY KEY (tree, handle)
+    PRIMARY KEY (tree, obj_type, handle)
 );
 CREATE INDEX IF NOT EXISTS search_obj_change ON search_obj (tree, change);
+-- the target's type follows from the kind: parent -> person, participant -> event
 CREATE TABLE IF NOT EXISTS search_ref (
     tree TEXT NOT NULL,
+    from_type TEXT NOT NULL,
     from_handle TEXT NOT NULL,
     to_handle TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -105,13 +111,14 @@ _SQLITE = """
 CREATE TABLE IF NOT EXISTS search_doc (
     id INTEGER PRIMARY KEY,
     tree TEXT NOT NULL,
+    obj_type TEXT NOT NULL,
     handle TEXT NOT NULL,
     kind TEXT NOT NULL,
     variant TEXT NOT NULL,
     private BOOLEAN NOT NULL,
     content TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS search_doc_handle ON search_doc (tree, handle);
+CREATE INDEX IF NOT EXISTS search_doc_handle ON search_doc (tree, obj_type, handle);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     content, content='search_doc', content_rowid='id',
     tokenize='unicode61 remove_diacritics 0'
@@ -129,6 +136,7 @@ _POSTGRES = """
 CREATE TABLE IF NOT EXISTS search_doc (
     id BIGSERIAL PRIMARY KEY,
     tree TEXT NOT NULL,
+    obj_type TEXT NOT NULL,
     handle TEXT NOT NULL,
     kind TEXT NOT NULL,
     variant TEXT NOT NULL,
@@ -136,7 +144,7 @@ CREATE TABLE IF NOT EXISTS search_doc (
     content TEXT NOT NULL,
     tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED
 );
-CREATE INDEX IF NOT EXISTS search_doc_handle ON search_doc (tree, handle);
+CREATE INDEX IF NOT EXISTS search_doc_handle ON search_doc (tree, obj_type, handle);
 """
 
 # all tables of the index, in the order they can be dropped

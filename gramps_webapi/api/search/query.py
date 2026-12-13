@@ -252,14 +252,16 @@ def build_search(
         if pg:
             params[f"q{i}"] = to_tsquery(clause)
             branches.append(
-                f"SELECT d.handle, d.kind, {i} AS clause, ts_rank(d.tsv, q) AS r"
+                f"SELECT d.handle, d.obj_type, d.kind, {i} AS clause,"
+                f" ts_rank(d.tsv, q) AS r"
                 f" FROM search_doc d, to_tsquery('simple', :q{i}) q"
                 f" WHERE d.tree = :tree AND d.tsv @@ q AND {doc_visible}"
             )
         else:
             params[f"q{i}"] = to_fts5(clause)
             branches.append(
-                f"SELECT d.handle, d.kind, {i} AS clause, -bm25(search_fts) AS r"
+                f"SELECT d.handle, d.obj_type, d.kind, {i} AS clause,"
+                f" -bm25(search_fts) AS r"
                 f" FROM search_fts CROSS JOIN search_doc d ON d.id = search_fts.rowid"
                 f" WHERE search_fts MATCH :q{i} AND d.tree = :tree AND {doc_visible}"
             )
@@ -269,48 +271,56 @@ def build_search(
     materialized = "" if pg else "MATERIALIZED "
     families = not object_types or "family" in object_types
     events = not object_types or "event" in object_types
+    # hits are (handle, obj_type, clause, r): handles are only unique per type
     hits = [
-        "SELECT handle, clause, r FROM m WHERE kind = 'own'",
+        "SELECT handle, obj_type, clause, r FROM m WHERE kind = 'own'",
         # a person is also found by their name document
-        "SELECT handle, clause, r FROM names",
+        "SELECT handle, 'person', clause, r FROM names",
     ]
     if families:
         hits.append(
-            f"""SELECT f.from_handle, n.clause, n.r * {EXPANDED_WEIGHT} FROM names n
+            f"""SELECT f.from_handle, 'family', n.clause, n.r * {EXPANDED_WEIGHT}
+            FROM names n
             {join} search_ref f ON f.tree = :tree AND f.to_handle = n.handle
-                AND f.kind = 'parent'"""
+                AND f.kind = 'parent' AND f.from_type = 'family'"""
         )
     if events:
         hits.append(
-            f"""SELECT e.to_handle, n.clause, n.r * {EXPANDED_WEIGHT} FROM names n
+            f"""SELECT e.to_handle, 'event', n.clause, n.r * {EXPANDED_WEIGHT}
+            FROM names n
             {join} search_ref e ON e.tree = :tree AND e.from_handle = n.handle
-                AND e.kind = 'participant' AND {visible("e")}"""
+                AND e.from_type = 'person' AND e.kind = 'participant'
+                AND {visible("e")}"""
         )
         hits.append(
-            f"""SELECT e.to_handle, n.clause, n.r * {EXPANDED_WEIGHT} FROM names n
+            f"""SELECT e.to_handle, 'event', n.clause, n.r * {EXPANDED_WEIGHT}
+            FROM names n
             {join} search_ref f ON f.tree = :tree AND f.to_handle = n.handle
-                AND f.kind = 'parent'
-            {join} search_obj fo ON fo.tree = :tree AND fo.handle = f.from_handle
-                AND {visible("fo")}
+                AND f.kind = 'parent' AND f.from_type = 'family'
+            {join} search_obj fo ON fo.tree = :tree AND fo.obj_type = 'family'
+                AND fo.handle = f.from_handle AND {visible("fo")}
             {join} search_ref e ON e.tree = :tree AND e.from_handle = f.from_handle
-                AND e.kind = 'participant' AND {visible("e")}"""
+                AND e.from_type = 'family' AND e.kind = 'participant'
+                AND {visible("e")}"""
         )
     filters = _filters(params, object_types, change_op, change_value)
     ctes = f"""
     WITH m AS {materialized}({" UNION ALL ".join(branches)}),
     names AS {materialized}(
         SELECT m.handle, m.clause, m.r FROM m
-        {join} search_obj p ON p.tree = :tree AND p.handle = m.handle
-            AND {visible("p")}
-        WHERE m.kind = 'name'),
+        {join} search_obj p ON p.tree = :tree AND p.obj_type = 'person'
+            AND p.handle = m.handle AND {visible("p")}
+        WHERE m.kind = 'name' AND m.obj_type = 'person'),
     hits AS ({" UNION ALL ".join(hits)}),
-    best AS (SELECT handle, clause, max(r) AS r FROM hits GROUP BY handle, clause),
+    best AS (
+        SELECT handle, obj_type, clause, max(r) AS r FROM hits
+        GROUP BY handle, obj_type, clause),
     agg AS (
-        SELECT handle, sum(r) AS score FROM best
-        GROUP BY handle HAVING count(*) = {len(clauses)})"""
+        SELECT handle, obj_type, sum(r) AS score FROM best
+        GROUP BY handle, obj_type HAVING count(*) = {len(clauses)})"""
     source = f"""
-    FROM agg a JOIN search_obj o ON o.tree = :tree AND o.handle = a.handle
-        AND {visible("o")}{filters}"""
+    FROM agg a JOIN search_obj o ON o.tree = :tree AND o.obj_type = a.obj_type
+        AND o.handle = a.handle AND {visible("o")}{filters}"""
     if count_only:
         return _bind(f"{ctes} SELECT count(*) {source}", params), params
     sql = f"""{ctes}

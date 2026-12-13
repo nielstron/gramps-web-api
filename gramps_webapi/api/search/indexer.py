@@ -75,26 +75,33 @@ class SearchIndexer:
         with self.engine.connect() as conn:
             return conn.execute(statement, params).scalar() or 0
 
-    def _delete(self, conn: sa.Connection, handles: List[str]) -> None:
-        if not handles:
-            return
-        for table, column in (
-            ("search_doc", "handle"),
-            ("search_ref", "from_handle"),
-            ("search_obj", "handle"),
-        ):
-            conn.execute(
-                sa.text(
-                    f"DELETE FROM {table} WHERE tree = :tree AND {column} IN :handles"
-                ).bindparams(sa.bindparam("handles", expanding=True)),
-                {"tree": self.tree, "handles": handles},
-            )
+    def _delete(self, conn: sa.Connection, keys: List[tuple[str, str]]) -> None:
+        """Delete the rows of objects given as (obj_type, handle).
+
+        Handles are only unique per object type, so both identify an object.
+        """
+        by_type: Dict[str, List[str]] = {}
+        for obj_type, handle in keys:
+            by_type.setdefault(obj_type, []).append(handle)
+        for obj_type, handles in by_type.items():
+            for table, type_column, column in (
+                ("search_doc", "obj_type", "handle"),
+                ("search_ref", "from_type", "from_handle"),
+                ("search_obj", "obj_type", "handle"),
+            ):
+                conn.execute(
+                    sa.text(
+                        f"DELETE FROM {table} WHERE tree = :tree"
+                        f" AND {type_column} = :obj_type AND {column} IN :handles"
+                    ).bindparams(sa.bindparam("handles", expanding=True)),
+                    {"tree": self.tree, "obj_type": obj_type, "handles": handles},
+                )
 
     def _add_objects(self, rows: List[ObjectRows]) -> None:
         """Add objects to the index, replacing their previous rows."""
         tree = self.tree
         with self._write() as conn, conn.begin():
-            self._delete(conn, [obj.handle for obj in rows])
+            self._delete(conn, [(obj.obj_type, obj.handle) for obj in rows])
             objs = [
                 {
                     "tree": tree,
@@ -108,6 +115,7 @@ class SearchIndexer:
             docs = [
                 {
                     "tree": tree,
+                    "obj_type": obj.obj_type,
                     "handle": obj.handle,
                     "kind": kind,
                     "variant": variant,
@@ -120,6 +128,7 @@ class SearchIndexer:
             refs = [
                 {
                     "tree": tree,
+                    "from_type": obj.obj_type,
                     "from_handle": obj.handle,
                     "to_handle": to_handle,
                     "kind": kind,
@@ -239,12 +248,17 @@ class SearchIndexer:
             return
         db_timestamps = get_object_timestamps(db_handle)
         ix_timestamps = self._indexed_timestamps()
-        deleted: List[str] = []
+        deleted: List[tuple[str, str]] = []
         changed: list[tuple[str, str]] = []
         for class_name, db_items in db_timestamps.items():
-            ix_items = ix_timestamps.get(class_name.lower(), set())
+            obj_type = class_name.lower()
+            ix_items = ix_timestamps.get(obj_type, set())
             db_handles = {handle for handle, _ in db_items}
-            deleted += [handle for handle, _ in ix_items if handle not in db_handles]
+            deleted += [
+                (obj_type, handle)
+                for handle, _ in ix_items
+                if handle not in db_handles
+            ]
             changed += [
                 (class_name, handle) for handle, _ in sorted(db_items - ix_items)
             ]
@@ -272,7 +286,7 @@ class SearchIndexer:
         reference only counts if its target is in the index.
         """
         with self._write() as conn, conn.begin():
-            self._delete(conn, [handle])
+            self._delete(conn, [(class_name.lower(), handle)])
 
     def add_or_update_object(
         self, handle: str, db_handle: DbReadBase, class_name: str
